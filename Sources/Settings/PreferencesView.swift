@@ -2092,6 +2092,9 @@ struct RecordingSettingsTab: View {
     @AppStorage("bs_recordingCaptureAudio") private var captureAudio: Bool = false
     @AppStorage("bs_recordingCaptureMicrophone") private var captureMicrophone: Bool = false
     @AppStorage("bs_recordingCaptureCamera") private var captureCamera: Bool = false
+    @AppStorage("bs_recordingBeautifyCamera") private var beautifyCamera: Bool = false
+    @AppStorage("bs_recordingMirrorCamera") private var mirrorCamera: Bool = false
+    @AppStorage("bs_recordingBlurCameraBackground") private var blurCameraBackground: Bool = false
     @AppStorage("bs_recordingHighlightClicks") private var highlightClicks: Bool = false
     @State private var confirmsReset = false
 
@@ -2160,6 +2163,39 @@ struct RecordingSettingsTab: View {
                             .toggleStyle(.runeGlass)
                             .labelsHidden()
                             .accessibilityLabel("录制摄像头画中画")
+                    }
+                    if captureCamera {
+                        // 三个画面效果只在开了摄像头时才有意义（飞书录屏同款）。
+                        SettingsLine(
+                            icon: "wand.and.stars",
+                            title: "摄像头美颜",
+                            detail: "抹平肤色里细小的起伏，保留五官和发丝。"
+                        ) {
+                            Toggle("录制摄像头美颜", isOn: $beautifyCamera)
+                                .toggleStyle(.runeGlass)
+                                .labelsHidden()
+                                .accessibilityLabel("录制摄像头美颜")
+                        }
+                        SettingsLine(
+                            icon: "flip.horizontal",
+                            title: "摄像头镜像",
+                            detail: "把小窗画面左右翻转，像照镜子一样。"
+                        ) {
+                            Toggle("录制摄像头镜像", isOn: $mirrorCamera)
+                                .toggleStyle(.runeGlass)
+                                .labelsHidden()
+                                .accessibilityLabel("录制摄像头镜像")
+                        }
+                        SettingsLine(
+                            icon: "aperture",
+                            title: "摄像头背景虚化",
+                            detail: "只把人物后面的背景糊掉，突出人物。"
+                        ) {
+                            Toggle("录制摄像头背景虚化", isOn: $blurCameraBackground)
+                                .toggleStyle(.runeGlass)
+                                .labelsHidden()
+                                .accessibilityLabel("录制摄像头背景虚化")
+                        }
                     }
                     SettingsLine(
                         icon: "circle.dotted",
@@ -2236,6 +2272,9 @@ struct RecordingSettingsTab: View {
                 captureAudio = false
                 captureMicrophone = false
                 captureCamera = false
+                beautifyCamera = false
+                mirrorCamera = false
+                blurCameraBackground = false
                 highlightClicks = false
             }
             Button("取消", role: .cancel) {}

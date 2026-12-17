@@ -8,12 +8,15 @@
 ///   但量化到缩略图行，精度有限。
 ///
 /// 因此仲裁规则是**投票为主、配准为辅**：
-/// 1. 投票给出位移 → 配准同向且量级一致时用配准值精化，否则信投票；
+/// 1. 投票给出位移 → 配准同向且量级一致时用配准值精化；两路分歧时先信投票，
+///    仅当配准通过了假设施加验证（灰度按其方向和量级直接对分）才允许它翻案：
+///    同向取量级较小的一路（错的一方只会多报整数个周期），反向信配准的方向；
 /// 2. 投票判“未变” → 配准声称移动时必须有近乎完美的灰度支持才放行；
 /// 3. 投票无重叠 → 配准单独立场需通过假设施加验证（灰度按其方向和
 ///    量级直接对分），否则按不可信处理；
 /// 4. 任何来源的位移超过单帧上限（默认 0.9 帧高）都视为不可信——
-///    正常小步滚动到不了这个量级，能到的大多是锁错拍或页面跳变。
+///    正常小步滚动到不了这个量级，能到的大多是锁错拍或页面跳变；
+///    投票超上限时只剩配准，按规则 3 验证后才单独成立。
 public enum ScrollDisplacementResolver {
 
     public struct Options: Sendable, Equatable {
@@ -79,8 +82,37 @@ public enum ScrollDisplacementResolver {
                 // 两票一致:用配准值精化(亚像素取整更准)
                 return vision
             }
-            // 不一致(典型:配准锁到周期倍数)→ 信投票
-            return abs(gray) <= jumpCap ? gray : nil
+            // 不一致。投票自己超过单帧上限 = 投票不可信,退回“只剩配准”的
+            // 规则 3:配准必须通过假设施加验证才单独成立,否则整体不可信。
+            // (实测:配准 300 行、灰度分 0,投票 659 行超上限——一刀切判不可信
+            // 会让这一帧走尾部重锚,重锚在周期页面上抓到 −167 行,整段回退。)
+            guard abs(gray) <= jumpCap else {
+                if let vision = visionValue, visionMoving, abs(vision) <= jumpCap,
+                   let score = visionHypothesisScore,
+                   score <= options.visionHypothesisMaximumScore {
+                    return vision
+                }
+                return nil
+            }
+            // 配准若连自己的假设都没通过灰度验证(典型:锁到重复卡片的周期
+            // 倍数,把 140 报成 520),它对投票的任何异议都无效 → 信投票。
+            guard let vision = visionValue, visionMoving, abs(vision) <= jumpCap,
+                  let score = visionHypothesisScore,
+                  score <= options.visionHypothesisMaximumScore else {
+                return gray
+            }
+            if (vision > 0) != (gray > 0) {
+                // 方向相反:周期内容上“下移 x”和“上移 周期 − x”在行投影里
+                // 一模一样,投票分不清方向;配准靠特征对应定方向,更可信。
+                // (实测 240 步长撞上 482 周期的页面:配准说下移 240,投票说
+                // 上移 228,信投票会整页倒着拼。)
+                return vision
+            }
+            // 同向量级不一致:出错的那一路只会把位移报成“真位移 ± 周期”,
+            // 真位移是两者中较小的那个——记录在案的同向分歧(含回归用例:
+            // 配准 385/420/520 对投票 135/150/140,投票 604 对配准 180)
+            // 无一例外。取较小者,两路谁对就采信谁。
+            return abs(vision) < abs(gray) ? vision : gray
         }
 
         // ② 投票无重叠:配准单独立场需过假设施加验证

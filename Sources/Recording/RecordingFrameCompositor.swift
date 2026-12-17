@@ -32,13 +32,41 @@ final class RecordingFrameCompositor: @unchecked Sendable {
         let age: TimeInterval
     }
 
+    /// 摄像头画面的三个效果（飞书录屏同款）。全关时合成链路和原来一字不差。
+    struct CameraEffects: Equatable, Sendable {
+        /// 美颜：磨皮。
+        var beautify = false
+        /// 镜像：左右翻转。
+        var mirror = false
+        /// 背景虚化：人物分割后只把背景糊掉。
+        var blurBackground = false
+
+        init(beautify: Bool = false, mirror: Bool = false, blurBackground: Bool = false) {
+            self.beautify = beautify
+            self.mirror = mirror
+            self.blurBackground = blurBackground
+        }
+
+        init(options: RecordingOptions) {
+            self.init(
+                beautify: options.beautifyCamera,
+                mirror: options.mirrorCamera,
+                blurBackground: options.blurCameraBackground
+            )
+        }
+
+        var isEnabled: Bool { beautify || mirror || blurBackground }
+    }
+
     private let layout: Layout
+    private let cameraEffects: CameraEffects
     private let ciContext: CIContext
     private var pool: CVPixelBufferPool?
     private let lock = NSLock()
 
-    init(layout: Layout = Layout()) {
+    init(layout: Layout = Layout(), cameraEffects: CameraEffects = CameraEffects()) {
         self.layout = layout
+        self.cameraEffects = cameraEffects
         // workingColorSpace / outputColorSpace 传 NSNull = 不做色彩空间转换，
         // 屏幕原本是什么颜色就录成什么颜色。
         self.ciContext = CIContext(options: [
@@ -111,7 +139,13 @@ final class RecordingFrameCompositor: @unchecked Sendable {
             }
 
             let target = targetRect(in: bounds.size)
-            composite = aspectFit(cameraImage, into: target).composited(over: composite)
+            let fitted = aspectFit(cameraImage, into: target)
+            // 效果放在缩放**之后**：分割、模糊只处理小窗那么大的图，开销与
+            // 摄像头原始分辨率无关。
+            let bubble = cameraEffects.isEnabled
+                ? Self.applyCameraEffects(fitted, effects: cameraEffects)
+                : fitted
+            composite = bubble.composited(over: composite)
         }
 
         ciContext.render(
@@ -150,6 +184,83 @@ final class RecordingFrameCompositor: @unchecked Sendable {
         let dx = rect.minX - scaledExtent.minX + (rect.width - scaledExtent.width) / 2
         let dy = rect.minY - scaledExtent.minY + (rect.height - scaledExtent.height) / 2
         return scaled.transformed(by: CGAffineTransform(translationX: dx, y: dy))
+    }
+
+    /// 摄像头画面效果，全是系统自带的 Core Image 滤镜，整条链在 GPU 上跑。
+    ///
+    /// 顺序：镜像（纯翻转）→ 背景虚化 → 美颜。虚化要靠人物分割，必须在磨皮之前
+    /// 看到原始画面；翻转放最前面，后两步在翻转后的坐标里做，位置才对得上。
+    static func applyCameraEffects(_ image: CIImage, effects: CameraEffects) -> CIImage {
+        var result = image
+        let extent = result.extent
+        guard extent.width > 1, extent.height > 1 else { return result }
+
+        if effects.mirror {
+            result = result
+                .transformed(by: CGAffineTransform(scaleX: -1, y: 1))
+                .transformed(by: CGAffineTransform(translationX: extent.maxX + extent.minX, y: 0))
+        }
+
+        if effects.blurBackground {
+            // 系统的人物分割滤镜：输出一张蒙版，分辨率低于原图（快速档约 192×256）。
+            let mask = result.applyingFilter(
+                "CIPersonSegmentation",
+                parameters: ["inputQualityLevel": 2]
+            )
+            let maskExtent = mask.extent
+            let scaleX = extent.width / max(1, maskExtent.width)
+            let scaleY = extent.height / max(1, maskExtent.height)
+            let fullMask = mask
+                .transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+                .transformed(by: CGAffineTransform(translationX: extent.minX, y: extent.minY))
+                // 这张蒙版是“纯红”的：人物 = 红 255、绿蓝 0，背景全 0。混合滤镜
+                // 不看红色通道，直接拿去用会把整张图都当成背景糊掉（实测）。
+                // 先把红通道复制到三个通道，变成真正的灰度蒙版。
+                .applyingFilter(
+                    "CIColorMatrix",
+                    parameters: [
+                        "inputRVector": CIVector(x: 1, y: 0, z: 0, w: 0),
+                        "inputGVector": CIVector(x: 1, y: 0, z: 0, w: 0),
+                        "inputBVector": CIVector(x: 1, y: 0, z: 0, w: 0),
+                        "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)
+                    ]
+                )
+                // 边缘羽化：蒙版是低分辨率的，硬边会像剪纸。
+                .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 3])
+                .cropped(to: extent.insetBy(dx: -8, dy: -8))
+            let blurred = result.applyingFilter(
+                "CIGaussianBlur",
+                parameters: [kCIInputRadiusKey: 14]
+            )
+            result = result.applyingFilter(
+                "CIBlendWithMask",
+                parameters: [
+                    kCIInputBackgroundImageKey: blurred,
+                    kCIInputMaskImageKey: fullMask
+                ]
+            )
+            // 模糊会把画面往外“晕”出十几像素，不加裁切会在小窗四周留一圈光晕。
+            .cropped(to: extent)
+        }
+
+        if effects.beautify {
+            // 磨皮：降噪把肤色里细小的起伏抹平，再按 7:3 和原图混回去——
+            // 全用降噪图会连眼睛、发丝一起糊掉。
+            let smoothed = result.applyingFilter(
+                "CINoiseReduction",
+                parameters: [
+                    "inputNoiseLevel": 0.04,
+                    kCIInputSharpnessKey: 0.4
+                ]
+            )
+            let smoothedWeight = smoothed.applyingFilter(
+                "CIColorMatrix",
+                parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0.7)]
+            )
+            result = smoothedWeight.composited(over: result)
+        }
+
+        return result
     }
 
     /// 画点击高亮圈：越点越淡、圈越滚越大，像系统自己的点击提示。

@@ -191,14 +191,43 @@ private struct RecordingOptionsView: View {
     // 摄像头
 
     private var cameraRow: some View {
-        toggleRow(
-            title: "摄像头",
-            systemImage: "video",
-            isOn: options.captureCamera,
-            unavailableReason: cameraState.reason
-        ) {
-            options.captureCamera.toggle()
+        VStack(alignment: .leading, spacing: 8) {
+            toggleRow(
+                title: "摄像头",
+                systemImage: "video",
+                isOn: options.captureCamera,
+                unavailableReason: cameraState.reason
+            ) {
+                options.captureCamera.toggle()
+            }
+            if options.captureCamera {
+                // 飞书录屏同款的三个画面效果：开了摄像头才出现，一排小胶囊。
+                HStack(spacing: 6) {
+                    effectChip("美颜", isOn: options.beautifyCamera, hint: "磨皮：抹平肤色里细小的起伏，保留五官和发丝") {
+                        options.beautifyCamera.toggle()
+                    }
+                    effectChip("镜像", isOn: options.mirrorCamera, hint: "把摄像头画面左右翻转，像照镜子一样") {
+                        options.mirrorCamera.toggle()
+                    }
+                    effectChip("背景虚化", isOn: options.blurCameraBackground, hint: "只把人物后面的背景糊掉，突出人物") {
+                        options.blurCameraBackground.toggle()
+                    }
+                }
+                .padding(.leading, 24)
+            }
         }
+    }
+
+    private func effectChip(
+        _ title: String,
+        isOn: Bool,
+        hint: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        segmentButton(title: title, isSelected: isOn, action: action)
+            .help(hint)
+            .accessibilityLabel("摄像头\(title)")
+            .accessibilityValue(isOn ? "已开启" : "已关闭")
     }
 
     // 鼠标

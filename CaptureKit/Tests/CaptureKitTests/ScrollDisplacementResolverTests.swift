@@ -143,6 +143,23 @@ import Testing
             grayHeight: grayHeight,
             fullHeight: fullHeight
         ) == nil)
+
+        // 投票超上限(480)但配准 300 行且假设通过验证 → 退回“只剩配准”的规则
+        #expect(ScrollDisplacementResolver.resolve(
+            visionRows: 300,
+            grayMatch: gray,
+            visionHypothesisScore: 4,
+            grayHeight: grayHeight,
+            fullHeight: fullHeight
+        ) == 300)
+        // 配准也没通过验证 → 整体不可信
+        #expect(ScrollDisplacementResolver.resolve(
+            visionRows: 300,
+            grayMatch: gray,
+            visionHypothesisScore: 25,
+            grayHeight: grayHeight,
+            fullHeight: fullHeight
+        ) == nil)
     }
 
     @Test func noEvidenceAtAllIsUntrusted() {
@@ -166,5 +183,57 @@ import Testing
             fullHeight: fullHeight
         )
         #expect(resolved == 150)
+    }
+
+    @Test func verifiedVisionOverturnsLargerVote() {
+        // 回归:自动滚动被滚轮接管后的第一帧,版式周期重复的页面上投票把
+        // 180 行报成 604 行,配准 180 行且自身假设通过灰度验证 → 采信配准。
+        // (信投票的后果:整帧被重复条带闸门拦掉,手动拼接卡住。)
+        let gray = ScrollMatch(direction: .down, offsetRows: 60, score: 3)  // → 300
+        #expect(ScrollDisplacementResolver.resolve(
+            visionRows: 90,
+            grayMatch: gray,
+            visionHypothesisScore: 4,
+            grayHeight: grayHeight,
+            fullHeight: fullHeight
+        ) == 90)
+
+        // 配准没通过假设验证,或根本没给分数 → 对投票的异议无效
+        #expect(ScrollDisplacementResolver.resolve(
+            visionRows: 90,
+            grayMatch: gray,
+            visionHypothesisScore: 20,
+            grayHeight: grayHeight,
+            fullHeight: fullHeight
+        ) == 300)
+        #expect(ScrollDisplacementResolver.resolve(
+            visionRows: 90,
+            grayMatch: gray,
+            visionHypothesisScore: nil,
+            grayHeight: grayHeight,
+            fullHeight: fullHeight
+        ) == 300)
+    }
+
+    @Test func verifiedVisionDecidesDirectionWhenVoteFlips() {
+        // 周期页面上“下移 240”和“上移 482−240”在行投影里一模一样,
+        // 投票会选反方向;配准方向正确且假设通过验证 → 按配准的方向走。
+        let gray = ScrollMatch(direction: .up, offsetRows: 46, score: 3)  // → -230
+        #expect(ScrollDisplacementResolver.resolve(
+            visionRows: 240,
+            grayMatch: gray,
+            visionHypothesisScore: 4,
+            grayHeight: grayHeight,
+            fullHeight: fullHeight
+        ) == 240)
+
+        // 配准未通过验证 → 维持投票的方向
+        #expect(ScrollDisplacementResolver.resolve(
+            visionRows: 240,
+            grayMatch: gray,
+            visionHypothesisScore: 25,
+            grayHeight: grayHeight,
+            fullHeight: fullHeight
+        ) == -230)
     }
 }

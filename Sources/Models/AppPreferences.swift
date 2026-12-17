@@ -17,6 +17,9 @@ enum AppPreferences {
     private static let recordingCaptureAudioKey = "bs_recordingCaptureAudio"
     private static let recordingCaptureMicrophoneKey = "bs_recordingCaptureMicrophone"
     private static let recordingCaptureCameraKey = "bs_recordingCaptureCamera"
+    private static let recordingBeautifyCameraKey = "bs_recordingBeautifyCamera"
+    private static let recordingMirrorCameraKey = "bs_recordingMirrorCamera"
+    private static let recordingBlurCameraKey = "bs_recordingBlurCameraBackground"
     private static let recordingHighlightClicksKey = "bs_recordingHighlightClicks"
     private static let recordingFormatKey = "bs_recordingFormat"
     private static let fileNameFormatKey = "bs_fileNameFormat"
@@ -227,6 +230,22 @@ enum AppPreferences {
     static var recordingCaptureCamera: Bool {
         get { UserDefaults.standard.object(forKey: recordingCaptureCameraKey) as? Bool ?? false }
         set { UserDefaults.standard.set(newValue, forKey: recordingCaptureCameraKey) }
+    }
+
+    /// 摄像头画面效果（美颜 / 镜像 / 背景虚化），默认全关。
+    static var recordingBeautifyCamera: Bool {
+        get { UserDefaults.standard.object(forKey: recordingBeautifyCameraKey) as? Bool ?? false }
+        set { UserDefaults.standard.set(newValue, forKey: recordingBeautifyCameraKey) }
+    }
+
+    static var recordingMirrorCamera: Bool {
+        get { UserDefaults.standard.object(forKey: recordingMirrorCameraKey) as? Bool ?? false }
+        set { UserDefaults.standard.set(newValue, forKey: recordingMirrorCameraKey) }
+    }
+
+    static var recordingBlurCameraBackground: Bool {
+        get { UserDefaults.standard.object(forKey: recordingBlurCameraKey) as? Bool ?? false }
+        set { UserDefaults.standard.set(newValue, forKey: recordingBlurCameraKey) }
     }
 
     /// 鼠标点击高亮：点击处画一个圈。

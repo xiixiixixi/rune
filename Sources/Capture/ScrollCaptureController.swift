@@ -31,8 +31,12 @@ enum ScrollCaptureMode: String {
     }
 }
 
-/// 滚动截图：框选滚动内容后手动滚动（默认，兼容性最高——飞书同款路线），
-/// 授权辅助功能后可切换为自动注入滚轮的增强模式。
+/// 滚动截图（飞书同款）：点「开始滚动」后由 Rune 自动向下滚动页面；
+/// 用户一滚滚轮、一挪鼠标，立刻交还控制权改成手动。
+///
+/// 自动滚动要往系统注入滚轮事件，需要「辅助功能」权限（飞书同样需要：
+/// 其 main_window.cc 的 OnAutoScrollButtonClick 先查权限，没有就提示并留在
+/// 手动）。没授权时退回手动，但把原因和开通办法写在控制条上，不再静默当手动。
 ///
 /// 拼接遵循钉钉/飞书的通用做法：相邻帧找重叠 → 只追加真正新出现的内容。
 /// 支持**双向**：向下滚追加到底部，向上滚（聊天记录补历史）插入顶部；
@@ -105,19 +109,61 @@ final class ScrollCaptureController {
     private var automaticCommandedPointsSinceAnchor: Int32 = 0
     private var lastUnchangedWasExact = false
     private var lastMismatchHadStationaryBody = false
+    /// 控制条据此显示「自动滚动」还是「授权自动滚动」。手动轮询时刷新，
+    /// 用户从系统设置授权回来后按钮文字立刻跟上。
+    private(set) var accessibilityTrusted = UIElementDetector.isTrusted
+    /// 飞书同款：用户自己的滚轮输入 = 收回自动滚动的控制权。
+    private var scrollTakeoverMonitor: Any?
+    /// 注入事件专用的事件源：带一个随机标记，用来和用户真实的滚动区分。
+    private let automaticScrollSource = CGEventSource(stateID: .hidSystemState)
+    private let automaticScrollUserData: Int64 = Int64.random(in: 1 ... Int64(Int32.max))
+    private var lastAutomaticScrollPostedAt: Date?
+    /// 最近一拍自己发出的滚轮数值（wheel1），用来识别“回声”。
+    private var lastAutomaticScrollWheel1: Int64?
+    private var automaticCursorGraceUntil: Date?
+    /// 锚区的半边长（点）：鼠标离选区中心超过这个距离、或挪出选区，
+    /// 才算用户挪了鼠标（见 automaticCursorLeftAnchor）。
+    private static let automaticCursorAnchorRadius: CGFloat = 160
+    /// 刚进入自动滚动时的宽限期：用户点完按钮手常还在动。
+    private static let automaticCursorGraceInterval: TimeInterval = 0.8
+    /// 自己注入的滚轮经系统转一手后可能认不出标记；发出后的这一小段里，
+    /// 与自己刚发的那一拍一模一样的滚轮事件一律当作回声忽略。
+    private static let automaticScrollEchoWindow: TimeInterval = 0.2
+    /// 飞书同款：系统「辅助功能」授权框每次启动最多主动弹 3 次，之后只给文字指引。
+    private static let maximumAccessibilityPrompts = 3
+    private static var accessibilityPromptCount = 0
     #if DEBUG
     private var auditOutputURL: URL?
     #endif
     /// 动态网页的图片懒加载通常会持续 1–3 秒；这段时间只原地重抓，不继续滚。
     private let maximumAutomaticMismatchRounds = 12
-    /// 自动滚动一步的距离（点）。
+    /// 自动滚动一步的距离（点），进入滚动截图时按选区高度取值：
+    /// `automaticScrollStep(forSelectionHeight:)`，140…240。
     ///
-    /// 实测：220 点会让区间跟踪判定"这一帧接不上"而回退，整页会丢两千像素；
-    /// 140 点在 700 点视口下仍留 560 点重叠（80%），配准稳定、不丢内容。
-    /// 提速靠"少抓帧 + 更快的到底确认"，不靠加大步长。
-    private let automaticScrollStep: Int32 = 140
-    /// capcap 同款帧数预算。
-    private let maximumFrames = 100
+    /// 早前固定 220 点时实测会回退丢内容，当时没查明原因；本次在 240 点步长上
+    /// 查到并兜住了一处真因——周期内容上的方向混叠（见 captureNextFrame）。
+    /// 140 点在 700 点视口下仍留 580 点重叠（80%），配准稳定、不丢内容。
+    /// （调试包可用 --audit-scroll-step= 临时覆盖，只为实测，见 applyAuditOverrides。）
+    private var automaticScrollStep: Int32 = 140
+    /// 步长 = 选区高度 ÷ 3，夹在 140…240 之间。下限保证小选区也有过半重叠；
+    /// 上限是因为周期内容里步长越大越容易撞上“半个周期”。
+    private static func automaticScrollStep(forSelectionHeight height: CGFloat) -> Int32 {
+        min(240, max(140, Int32((height / 3).rounded(.down))))
+    }
+    /// 发出滚轮后、开始抓帧前的固定等待。默认不等：停稳探测自己会“先看到
+    /// 画面动了，再等它停”（见 captureSettledFrame），固定干等只是白费时间。
+    /// （调试包可用 --audit-scroll-sleep= 临时覆盖，只为对照实测。）
+    private var automaticScrollSettleDelay: Duration = .zero
+    /// 起步窗口：滚轮发出后最多等这么久看到画面开始动；一直没动才按
+    /// “滚不动”处理。比旧的“固定等 120 毫秒再看”对反应慢的页面更宽容。
+    private static let automaticScrollStartWindow: Duration = .milliseconds(250)
+    /// 连续几拍都没滚动的起步窗口（多半已经到底，正在做到底确认）：页面
+    /// 对前面几拍都没反应，再等满整个窗口只是拖长收尾。仍不短于旧的固定等待。
+    private static let automaticScrollRepeatWindow: Duration = .milliseconds(150)
+    /// 帧数预算。capcap 原值 100，在 140 点步长下只能截到约 1.4 万像素，
+    /// 实测 1.9 万像素的页面到 76% 就被截断；放开到 400（约 5.6 万像素，
+    /// 仍受 10 万像素的高度上限约束）。
+    private let maximumFrames = 400
 
     private enum FrameCaptureResult {
         case appended
@@ -130,7 +176,9 @@ final class ScrollCaptureController {
         case failed
     }
 
-    private init() {}
+    private init() {
+        automaticScrollSource?.userData = automaticScrollUserData
+    }
 
     func start(
         on screen: NSScreen? = nil,
@@ -183,9 +231,16 @@ final class ScrollCaptureController {
 
         targetRect = pointsRect
         targetProcessID = captureSource?.processID
-        // 默认手动（ScrollSnap/飞书路线：兼容一切应用，不需要程序控制别人）；
-        // 自动注入滚轮是需要辅助功能权限的增强模式，控制条上可切换。
-        mode = .manual
+        // 飞书同款：自动滚动是主角。已授权辅助功能且认得出目标应用就直接自动滚；
+        // 否则退回手动，原因和开通办法由控制条说清楚（见 manualReadyInstruction）。
+        accessibilityTrusted = UIElementDetector.isTrusted
+        mode = accessibilityTrusted && targetProcessID != nil ? .automatic : .manual
+        // 步长随选区高度走：选区越高一步滚得越远，重叠区始终占到三分之二；
+        // 小选区保底 140，大选区封顶 240。
+        automaticScrollStep = Self.automaticScrollStep(forSelectionHeight: pointsRect.height)
+        #if DEBUG
+        applyAuditOverrides()
+        #endif
         Self.logger.notice(
             "Locked target region width=\(Int(pointsRect.width), privacy: .public) height=\(Int(pointsRect.height), privacy: .public) mode=\(self.mode.rawValue, privacy: .public) accessibilityTrusted=\(UIElementDetector.isTrusted, privacy: .public) targetPID=\(self.targetProcessID ?? -1, privacy: .public)"
         )
@@ -236,7 +291,7 @@ final class ScrollCaptureController {
             stitchedHeight = first.image.height
             updateLivePreview()
             statusMessage = mode == .automatic
-                ? "点击“开始滚动”，或先调整到内容顶部"
+                ? "点击“开始滚动”后自动向下滚动；可先把页面调到顶部"
                 : manualReadyInstruction
             // The first ScreenCaptureKit request can itself cause a WindowServer
             // ordering pass. Reassert the panels once the session is ready so the
@@ -311,8 +366,10 @@ final class ScrollCaptureController {
         lastUnchangedWasExact = false
         if mode == .automatic {
             prepareAutomaticCursor()
-            statusMessage = "自动向下滚动中；可随时暂停或完成"
+            installScrollTakeoverMonitor()
+            statusMessage = automaticCaptureInstruction
         } else {
+            refreshAccessibilityTrust()
             statusMessage = manualCaptureInstruction
         }
         Self.logger.notice("Capture polling began in mode=\(self.mode.rawValue, privacy: .public)")
@@ -330,6 +387,7 @@ final class ScrollCaptureController {
         isAwaitingStart = false
         captureTask?.cancel()
         captureTask = nil
+        removeScrollTakeoverMonitor()
         restoreAutomaticCursor()
 
         // capcap 式收尾补帧：最后一次滚动状态不遗漏（无新增时为无害空转）
@@ -386,6 +444,7 @@ final class ScrollCaptureController {
         isActive = false
         isFinishing = false
         isAwaitingStart = false
+        removeScrollTakeoverMonitor()
         restoreAutomaticCursor()
         ScrollCaptureStatusBarController.shared.dismiss()
         reset()
@@ -402,31 +461,61 @@ final class ScrollCaptureController {
     func togglePause() {
         guard isActive, !isAwaitingStart, !isFinishing else { return }
         isPaused.toggle()
-        statusMessage = isPaused
-            ? "已暂停；画面不会继续滚动或拼接"
-            : (mode == .automatic
-                ? "自动向下滚动中；Esc 可提前完成"
-                : manualCaptureInstruction)
+        if isPaused {
+            statusMessage = "已暂停；画面不会继续滚动或拼接"
+        } else if mode == .automatic {
+            // 暂停期间鼠标多半已被挪去点按钮：恢复时重新对准选区中心并重给宽限期，
+            // 否则下一拍会把这段挪动当成“用户要接管”而又立刻停手。
+            prepareAutomaticCursor()
+            statusMessage = automaticCaptureInstruction
+        } else {
+            statusMessage = manualCaptureInstruction
+        }
     }
 
+    /// 控制条上那颗胶囊（飞书的「自动滚动 / 停止自动滚动」）。
     func toggleMode() {
         guard isActive, !isFinishing else { return }
         if mode == .automatic {
-            switchToManual(reason: "已切换为手动滚动；停顿不会自动结束")
+            switchToManual(reason: "已改为手动滚动；点“自动滚动”可恢复")
             return
         }
 
-        guard UIElementDetector.isTrusted, targetProcessID != nil else {
+        guard targetProcessID != nil else {
+            statusMessage = "没有识别到目标应用，无法自动滚动；请在选区内手动滚动"
+            Self.logger.notice("Automatic mode unavailable hasTargetProcess=false")
+            return
+        }
+        refreshAccessibilityTrust()
+        guard accessibilityTrusted else {
+            requestAutomaticScrollAccess()
+            return
+        }
+        enterAutomaticMode()
+    }
+
+    /// 飞书同款：想用自动滚动时才要「辅助功能」权限。系统授权框每次启动最多
+    /// 主动弹 3 次（飞书的上限同样是 3 次），之后只在控制条上给开通路径；
+    /// 用户从系统设置授权回来后不用重开截图，再点一次胶囊即生效。
+    private func requestAutomaticScrollAccess() {
+        if Self.accessibilityPromptCount < Self.maximumAccessibilityPrompts {
+            Self.accessibilityPromptCount += 1
             UIElementDetector.requestAccess()
-            statusMessage = targetProcessID == nil
-                ? "没有识别到目标应用；当前继续手动捕获"
-                : "自动滚动需要辅助功能权限；授权后再点一次"
             Self.logger.notice(
-                "Automatic mode unavailable accessibilityTrusted=\(UIElementDetector.isTrusted, privacy: .public) hasTargetProcess=\(self.targetProcessID != nil, privacy: .public)"
+                "Requested accessibility permission for automatic scrolling count=\(Self.accessibilityPromptCount, privacy: .public)"
             )
+        }
+        refreshAccessibilityTrust()
+        if accessibilityTrusted {
+            enterAutomaticMode()
             return
         }
+        statusMessage = isAwaitingStart
+            ? "自动滚动需要「辅助功能」权限；到 系统设置 › 隐私与安全性 › 辅助功能 勾选 Rune 后再点"
+            : "未授权辅助功能，暂为手动滚动；到 系统设置 › 隐私与安全性 › 辅助功能 勾选 Rune 后点“自动滚动”"
+    }
 
+    private func enterAutomaticMode() {
         mode = .automatic
         isPaused = false
         unchangedRounds = 0
@@ -438,11 +527,20 @@ final class ScrollCaptureController {
         automaticCommandedPointsSinceAnchor = 0
         lastUnchangedWasExact = false
         activateTargetApplication()
+        installScrollTakeoverMonitor()
         if isAwaitingStart {
             statusMessage = "已切换自动滚动；点击“开始滚动”"
         } else {
             prepareAutomaticCursor()
-            statusMessage = "自动向下滚动中；可随时暂停或完成"
+            statusMessage = automaticCaptureInstruction
+        }
+    }
+
+    private func refreshAccessibilityTrust() {
+        let trusted = UIElementDetector.isTrusted
+        if trusted != accessibilityTrusted {
+            accessibilityTrusted = trusted
+            Self.logger.notice("Accessibility trust changed trusted=\(trusted, privacy: .public)")
         }
     }
 
@@ -481,18 +579,38 @@ final class ScrollCaptureController {
 
                 let result: FrameCaptureResult
                 if self.mode == .automatic {
-                    if retryWithoutScrolling {
-                        try? await Task.sleep(for: .milliseconds(280))
-                    } else {
+                if retryWithoutScrolling {
+                    // 失配后的重看给页面留出收尾时间；只是“上一拍没动”的原地
+                    // 再看不用等那么久（停稳探测自己有起步窗口）。
+                    try? await Task.sleep(for: .milliseconds(self.unchangedRounds > 0 ? 60 : 280))
+                } else {
+                        // 滚轮事件落在光标处，所以每一拍都会把光标按回选区中心。
+                        // 用户把鼠标挪开 = 想自己来：必须先停手，否则鼠标会被
+                        // 反复拽回中心，连「完成」都点不到。
+                        if self.automaticCursorLeftAnchor() {
+                            Self.logger.notice("Pointer left the selection anchor; handing scrolling back to the user")
+                            self.handScrollingBackToUser(reason: "鼠标已移动，自动滚动已停止；点“自动滚动”继续，或直接手动滚动")
+                            continue
+                        }
                         self.postAutomaticScroll()
-                        try? await Task.sleep(for: .milliseconds(120))
+                        try? await Task.sleep(for: self.automaticScrollSettleDelay)
                     }
                     // capcap 式稳定门：连续两次抓帧字节签名完全相同才算停稳
                     // （平滑滚动/懒加载期间只观察不拼接）。
+                    let settleStarted = ContinuousClock.now
                     let stabilized = await self.captureSettledFrame(previous: self.previousImage)
+                    let settleEnded = ContinuousClock.now
                     guard !Task.isCancelled, self.isActive else { break }
                     result = await self.captureNextFrame(stabilized: stabilized)
+                    // 每拍的耗时拆解：等画面停稳用了多久、配准拼接用了多久，
+                    // 提速只动这两段里真正慢的那一段。
+                    Self.logger.debug(
+                        "Automatic step settleMs=\(Self.milliseconds(settleStarted.duration(to: settleEnded)), privacy: .public) registerMs=\(Self.milliseconds(settleEnded.duration(to: .now)), privacy: .public)"
+                    )
                 } else {
+                    // 用户可能刚去系统设置把「辅助功能」打开了：每拍核对一次，
+                    // 控制条上的胶囊才能从「授权自动滚动」变回「自动滚动」。
+                    self.refreshAccessibilityTrust()
                     try? await Task.sleep(for: .milliseconds(260))
                     guard !Task.isCancelled, self.isActive else { break }
                     result = await self.captureNextFrame()
@@ -532,7 +650,9 @@ final class ScrollCaptureController {
                         continue
                     }
                     uncertainStationaryRounds = 0
-                    retryWithoutScrolling = false
+                    // 画面没动：下一拍先原地再看一眼，不急着再发滚轮。页面偶尔
+                    // 会比抓帧慢半拍才响应，连发两拍就会一步跨出两倍距离。
+                    retryWithoutScrolling = true
                     // 完全相同的画面通常表示之前的滚轮命令没有推进锚点。
                     // 不能把这些疑似无效命令继续累加，否则稍后内容加载时
                     // 位移上限会膨胀到整屏，周期卡片又能造成跳页。
@@ -678,6 +798,11 @@ final class ScrollCaptureController {
         }
     }
 
+    private static func milliseconds(_ duration: Duration) -> Int64 {
+        let parts = duration.components
+        return parts.seconds * 1_000 + parts.attoseconds / 1_000_000_000_000_000
+    }
+
     /// 画面变化量阈值：两张图"看起来一样"的最大中位行差（0–255）。
     ///
     /// 滚动时整屏内容换位，每一行都变了 → 中位行差很大；
@@ -733,46 +858,85 @@ final class ScrollCaptureController {
     /// 现在改成和飞书一个思路：滚动时整屏在动（变化量大），停下后只有一小块
     /// 在闪（变化量极小）。用中位行差当停稳判据，局部动画不再冒充"还在滚"。
     ///
-    /// 第一帧拿上一段定格帧当基准：画面完全没动（变化量为 0）就直接收工，
-    /// 这是"已经到底"的信号，顺带省掉一次抓帧——底部确认因此快得多。
+    /// 第一帧拿上一段定格帧当基准（下称“滚动前画面”）。
+    ///
+    /// **先看到动，再等它停**：发完滚轮立刻抓帧，拿到的可能还是滚动前的画面
+    /// （抓帧比页面响应快）。如果把这一帧当成“页面没动 = 到底了”，下一步就会
+    /// 误判——实测直接删掉固定等待后，长图在第 2 段就卡死。所以先用一小段
+    /// “起步窗口”等画面相对滚动前画面发生变化：窗口内动了，才进入停稳判定；
+    /// 一直没动才是真的“滚不动”（到底 / 滚轮落空），交回上层走到底确认。
+    /// 实测 Safari 收到滚轮后 30 毫秒内画面就已在终点，于是每拍省下原先
+    /// 固定等待的 120 毫秒；带滚动动画的页面仍由停稳判定等到动画结束。
     private func captureSettledFrame(previous: CGImage?) async -> CGImage? {
         guard let targetRect else { return nil }
-        var previousProbe = previous.flatMap { Self.grayscale($0, width: Self.motionProbeWidth) }
+        let referenceProbe = previous.flatMap { Self.grayscale($0, width: Self.motionProbeWidth) }
+        var previousProbe = referenceProbe
         var lastFrame: CGImage?
         var quietRounds = 0
         var waitMilliseconds = 16
-        // 预算从 20 轮降到 16 轮：真页面停稳只需要 2–3 轮，
-        // 剩下的余量留给"滚不动"的情况去走到底确认流程。
-        for _ in 0..<16 {
-            guard !Task.isCancelled else { return lastFrame }
-            guard let frame = try? await engine.capture(.region(targetRect)).image else {
-                try? await Task.sleep(for: .milliseconds(30))
-                continue
-            }
-            guard let probe = Self.grayscale(frame, width: Self.motionProbeWidth) else {
+        // 没有滚动前画面可对照时无从判断“动没动”，直接按动过处理。
+        var hasStartedMoving = referenceProbe == nil
+        let started = ContinuousClock.now
+        #if DEBUG
+        var probeLog = [String]()
+        #endif
+        // 轮询包进内嵌函数：每条返回路径都经过同一条探测日志。
+        func settle() async -> CGImage? {
+            // 预算从 20 轮降到 16 轮：真页面停稳只需要 2–3 轮，
+            // 剩下的余量留给"滚不动"的情况去走到底确认流程。
+            for _ in 0..<16 {
+                guard !Task.isCancelled else { return lastFrame }
+                guard let frame = try? await engine.capture(.region(targetRect)).image else {
+                    try? await Task.sleep(for: .milliseconds(30))
+                    continue
+                }
+                guard let probe = Self.grayscale(frame, width: Self.motionProbeWidth) else {
+                    lastFrame = frame
+                    try? await Task.sleep(for: .milliseconds(waitMilliseconds))
+                    waitMilliseconds = min(waitMilliseconds * 3 / 2, 60)
+                    continue
+                }
+                if let previousProbe {
+                    let motion = Self.medianRowDifference(previousProbe, probe)
+                    // 相对滚动前画面的变化量：页面到底动没动。
+                    let referenceMotion = referenceProbe.map { Self.medianRowDifference($0, probe) }
+                    #if DEBUG
+                    probeLog.append("t=\(Self.milliseconds(started.duration(to: .now))) r=\(referenceMotion ?? -1) m=\(motion)")
+                    #endif
+                    if !hasStartedMoving {
+                        if let referenceMotion, referenceMotion > Self.quietMotionThreshold {
+                            hasStartedMoving = true
+                        } else if started.duration(to: .now)
+                            < (unchangedRounds == 0 ? Self.automaticScrollStartWindow : Self.automaticScrollRepeatWindow) {
+                            try? await Task.sleep(for: .milliseconds(waitMilliseconds))
+                            waitMilliseconds = min(waitMilliseconds * 3 / 2, 60)
+                            continue
+                        } else {
+                            return frame
+                        }
+                    }
+                    if motion <= Self.quietMotionThreshold {
+                        quietRounds += 1
+                        // 变化量为 0 = 两帧看起来一模一样 = 页面已经停稳
+                        // （只剩个别像素在动，中位行差仍是 0）。
+                        // 差一点安静 = 还在收尾，再等一轮确认。
+                        if quietRounds >= 2 || motion < 0.05 { return frame }
+                    } else {
+                        quietRounds = 0
+                    }
+                }
+                previousProbe = probe
                 lastFrame = frame
                 try? await Task.sleep(for: .milliseconds(waitMilliseconds))
                 waitMilliseconds = min(waitMilliseconds * 3 / 2, 60)
-                continue
             }
-            if let previousProbe {
-                let motion = Self.medianRowDifference(previousProbe, probe)
-                if motion <= Self.quietMotionThreshold {
-                    quietRounds += 1
-                    // 变化量为 0 = 两帧看起来一模一样 = 页面已经停稳
-                    // （只剩个别像素在动，中位行差仍是 0）。
-                    // 差一点安静 = 还在收尾，再等一轮确认。
-                    if quietRounds >= 2 || motion < 0.05 { return frame }
-                } else {
-                    quietRounds = 0
-                }
-            }
-            previousProbe = probe
-            lastFrame = frame
-            try? await Task.sleep(for: .milliseconds(waitMilliseconds))
-            waitMilliseconds = min(waitMilliseconds * 3 / 2, 60)
+            return lastFrame
         }
-        return lastFrame
+        let settled = await settle()
+        #if DEBUG
+        Self.logger.debug("Settle probes \(probeLog.joined(separator: " "), privacy: .public)")
+        #endif
+        return settled
     }
 
     /// 右缘 `edgeWidth` 像素、1:1 灰度条带（滚动条检测需要列级分辨率，
@@ -925,6 +1089,14 @@ final class ScrollCaptureController {
         lastMismatchHadStationaryBody = false
         var provisionalFixedBands = false
         var acceptedFixedBands = false
+        // 用户刚接管的那一帧仍然“有账可查”：自动滚动最后一拍滚轮已经发出，
+        // 但还没被任何一帧核销。这一帧沿用自动模式的“按指令距离引导配准”，
+        // 否则手动模式第一帧要在全范围里找重叠，周期页面（卡片流、表格）很容易
+        // 投出错票。只引导这一帧，之后回到纯手动逻辑。
+        let guidedByPendingCommand = mode == .manual && automaticCommandedPointsSinceAnchor > 0
+        defer {
+            if guidedByPendingCommand { automaticCommandedPointsSinceAnchor = 0 }
+        }
         defer {
             if provisionalFixedBands && !acceptedFixedBands {
                 discardProvisionalFixedBands(firstImage: previousImage)
@@ -935,6 +1107,9 @@ final class ScrollCaptureController {
             return .limitReached
         }
         do {
+            // 分项计时（调试包里才真正记录）：一拍的耗时拆到每一步，
+            // 提速只动真正慢的那一段，不靠猜。
+            var profiler = StepProfiler()
             let nextImage: CGImage
             if let stabilized {
                 nextImage = stabilized
@@ -953,6 +1128,7 @@ final class ScrollCaptureController {
             }
             guard let previousFullGray = Self.grayscale(previousImage),
                   let currentFullGray = Self.grayscale(nextImage) else { return .failed }
+            profiler.lap("grayFull")
             // 文档在视口下方增长时，正文主体没动；可能只有底缘
             // 露出新卡片的一小条，也可能只有右侧滚动条改变。
             // 仅这种失配才允许“到底确认”补滚。
@@ -960,10 +1136,12 @@ final class ScrollCaptureController {
                 previous: previousFullGray,
                 current: currentFullGray
             )
+            profiler.lap("bodyStat")
             // "画面看起来一样"而不是"逐字节一样"：动画页滚到底时，两帧只有
             // 红点/轮播在变，用旧的逐字节判据会永远认不出"已经到底"，
             // 只能甩一句"页面持续变化"让用户自己点完成。
             lastUnchangedWasExact = Self.framesLookIdentical(previousImage, nextImage)
+            profiler.lap("ident")
 
             // 只在第一段内容尚未拼入时确定固定栏。一旦改变视口高度，既有
             // 区间坐标就会失效，所以不能在截到一半后再重新裁切。
@@ -988,6 +1166,7 @@ final class ScrollCaptureController {
                     provisionalFixedBands = true
                 }
             }
+            profiler.lap("fixedBands")
             guard let previousContent = contentImage(previousImage),
                   let currentContent = contentImage(nextImage) else { return .failed }
             let previousGray: GrayImage
@@ -1004,11 +1183,12 @@ final class ScrollCaptureController {
                   let previousFineGray = Self.grayscale(
                     previousContent, width: Self.fineGrayWidth
                 ),
-                  let currentFineGray = Self.grayscale(
-                    currentContent, width: Self.fineGrayWidth
+                    let currentFineGray = Self.grayscale(
+                        currentContent, width: Self.fineGrayWidth
                 ) else {
                 return .failed
             }
+            profiler.lap("gray4")
             previousGray = previousFineGray
             currentGray = currentFineGray
 
@@ -1018,6 +1198,7 @@ final class ScrollCaptureController {
                 previous: previousContent,
                 current: currentContent
             )
+            profiler.lap("vision")
             let commandedPoints = automaticCommandedPointsSinceAnchor > 0
                 ? automaticCommandedPointsSinceAnchor : automaticScrollStep
             let commandedGrayRows = max(2, Int((
@@ -1025,15 +1206,20 @@ final class ScrollCaptureController {
                     / CGFloat(currentContent.height)
                     * CGFloat(currentCoarseGray.height)
             ).rounded()))
-            let preferredOffset = mode == .automatic
+            let preferredOffset = mode == .automatic || guidedByPendingCommand
                 ? (automaticCommandedPointsSinceAnchor > 0
                     ? commandedGrayRows : lastSampledScrollRows ?? commandedGrayRows)
                 : nil
             // 自动滚动有明确的滚轮距离。周期卡片可能让配准算法误选
             // 远处的另一张相似卡片；这种“大跳跃”必须停下，而非拼接。
+            // 引导范围：自动滚动按指令距离的 1.8 倍封顶；刚接管的那一帧还叠加了
+            // 用户自己滚的那一下，距离不可知，放宽到画面高度的 85%（再大就没有
+            // 足够重叠可配准了）。
             let maximumAutomaticGrayRows = mode == .automatic
                 ? min(currentGray.height - 1, max(3, Int((Double(commandedGrayRows) * 1.8).rounded(.up))))
-                : nil
+                : (guidedByPendingCommand
+                    ? min(currentGray.height - 1, Int(Double(currentGray.height) * 0.85))
+                    : nil)
             let grayMatch = ScrollOverlapDetector.detectScrollTwoScale(
                 coarsePrevious: ScrollGrayFrame(
                     pixels: previousCoarseGray.pixels,
@@ -1059,6 +1245,7 @@ final class ScrollCaptureController {
                 preferredDirection: mode == .automatic ? (lastScrollDirection ?? .down) : nil,
                 maximumOffset: maximumAutomaticGrayRows
             )
+            profiler.lap("grayDetect")
             let visionScore: Double? = visionRows.flatMap { rows in
                 let grayRows = max(1, Int((
                     Double(abs(rows)) / Double(currentContent.height)
@@ -1073,6 +1260,38 @@ final class ScrollCaptureController {
                     direction: rows >= 0 ? .down : .up
                 )
             }
+            profiler.lap("visionScore")
+            #if DEBUG
+            // 仲裁诊断：两路证据分歧时，把各自假设的重叠区得分（越小越可信）
+            // 一起打出来，用来校准分歧规则，而不是凭一两次现象拍脑袋。
+            if let visionRows, let grayMatch, grayMatch.offsetRows > 0 {
+                let voteFull = max(1, Int((
+                    Double(grayMatch.offsetRows) / Double(currentGray.height)
+                        * Double(currentContent.height)
+                ).rounded())) * (grayMatch.direction == .down ? 1 : -1)
+                let agreement = max(6, currentContent.height * 6 / 100)
+                if (voteFull > 0) != (visionRows > 0)
+                    || abs(abs(voteFull) - abs(visionRows)) > agreement {
+                    func hypothesisScore(_ candidate: Int) -> Double {
+                        let rows = max(1, Int((
+                            Double(abs(candidate)) / Double(currentContent.height)
+                                * Double(currentGray.height)
+                        ).rounded()))
+                        return ScrollOverlapDetector.scoreOffset(
+                            previous: previousGray.pixels,
+                            current: currentGray.pixels,
+                            width: previousGray.width,
+                            height: previousGray.height,
+                            offsetRows: rows,
+                            direction: candidate > 0 ? .down : .up
+                        ) ?? -1
+                    }
+                    Self.logger.debug(
+                        "Arbitration disagreement vision=\(visionRows, privacy: .public) visionScore=\(visionScore ?? -1, privacy: .public) vote=\(voteFull, privacy: .public) voteScore=\(grayMatch.score, privacy: .public) voteOverlap=\(hypothesisScore(voteFull), privacy: .public) visionOverlap=\(hypothesisScore(visionRows), privacy: .public)"
+                    )
+                }
+            }
+            #endif
             var recoveredFromTail = false
             let resolvedDisplacement = ScrollDisplacementResolver.resolve(
                 visionRows: visionRows,
@@ -1081,6 +1300,7 @@ final class ScrollCaptureController {
                 grayHeight: currentGray.height,
                 fullHeight: currentContent.height
             )
+            profiler.lap("resolve")
             var displacement: Int
             if let resolvedDisplacement {
                 displacement = resolvedDisplacement
@@ -1125,6 +1345,33 @@ final class ScrollCaptureController {
                 }
             }
             guard displacement != 0 else { return .unchanged }
+            // 自动滚动只会向下滚。解出“向上”且不是橡皮筋回弹的量级，只可能是
+            // 周期内容把测量带偏了——下移 x 和上移“周期 − x”在周期页面（卡片
+            // 流、表格行）上长得一模一样，步长接近半个周期时两路测量会各选一边。
+            // 实测 240 点步长撞上 482 点周期的页面：配准说下移 240，投票说上移
+            // 228，仲裁信了投票，整页悄悄吞掉 468 像素。配准方向对、量级又对得上
+            // 就采信配准；对不上宁可判失配重来，也绝不倒着拼。
+            if mode == .automatic, displacement < 0 {
+                let commandedPoints = automaticCommandedPointsSinceAnchor > 0
+                    ? automaticCommandedPointsSinceAnchor
+                    : automaticScrollStep
+                let bounceLimit = max(12, Int((CGFloat(commandedPoints) * scaleFactor).rounded()) / 3)
+                let commanded = max(1, abs(Int((CGFloat(commandedPoints) * scaleFactor).rounded())))
+                if abs(displacement) >= bounceLimit {
+                    if let visionRows, visionRows > 0,
+                       abs(visionRows - abs(displacement)) <= max(6, currentContent.height * 6 / 100) {
+                        Self.logger.notice(
+                            "Periodic alias corrected vote=\(displacement, privacy: .public) vision=\(visionRows, privacy: .public) commanded=\(commanded, privacy: .public)"
+                        )
+                        displacement = visionRows
+                    } else {
+                        Self.logger.notice(
+                            "Upward displacement rejected in automatic mode rows=\(displacement, privacy: .public) vision=\(visionRows ?? 0, privacy: .public) commanded=\(commanded, privacy: .public)"
+                        )
+                        return .mismatch
+                    }
+                }
+            }
             // "位移小得不像一次滚动"= 页面已经到底，只够橡皮筋回弹一点点。
             // 自动模式下门槛取指令步长的三分之一：页面回弹 11 像素（≈5 点）
             // 却按 140 点去滚动时，它不是"滚动了"，而是"到底了"——必须走
@@ -1138,6 +1385,7 @@ final class ScrollCaptureController {
                 minimumNewRows = max(8, currentContent.height / 200)
             }
             guard abs(displacement) >= minimumNewRows else { return .unchanged }
+            profiler.lap("verify")
             Self.logger.debug(
                 "Resolved displacement rows=\(displacement, privacy: .public) vision=\(visionRows ?? 0, privacy: .public) gray=\(grayMatch?.offsetRows ?? -1, privacy: .public) preferred=\(preferredOffset ?? -1, privacy: .public) max=\(maximumAutomaticGrayRows ?? -1, privacy: .public)"
             )
@@ -1239,6 +1487,7 @@ final class ScrollCaptureController {
                 let verbatim: Double = evidence?.verbatimRowRatio ?? -1
                 let shorter: Bool = evidence?.hasShorterMatch ?? false
                 let shorterVerbatim: Double = evidence?.shorterMatchVerbatimRowRatio ?? -1
+                profiler.lap("guardMeasure")
                 Self.logger.debug(
                     "Strip repetition rows=\(rows, privacy: .public) prepend=\(isPrepend, privacy: .public) mean=\(mean, privacy: .public) verbatim=\(verbatim, privacy: .public) shorterMatch=\(shorter, privacy: .public) shorterVerbatim=\(shorterVerbatim, privacy: .public)"
                 )
@@ -1252,6 +1501,7 @@ final class ScrollCaptureController {
                     )
                     return .duplicateRejected
                 }
+                profiler.lap("guardCheck")
 
                 fixedBandsLocked = true
                 acceptedFixedBands = true
@@ -1276,10 +1526,15 @@ final class ScrollCaptureController {
                     grayHeight: currentCoarseGray.height,
                     fullHeight: currentContent.height
                 )
+                profiler.lap("learn")
                 lastCaptureFailureDescription = nil
                 capturedFrameCount += 1
                 stitchedHeight += rows
                 updateLivePreview()
+                profiler.lap("preview")
+                #if DEBUG
+                Self.logger.debug("Step profile \(profiler.summary, privacy: .public)")
+                #endif
                 statusMessage = (mode == .automatic ? "自动滚动" : "手动滚动")
                     + "：已拼接 \(capturedFrameCount) 段"
                 Self.logger.debug(
@@ -1518,17 +1773,26 @@ final class ScrollCaptureController {
         targetRect.map { CGPoint(x: $0.midX, y: $0.midY) }
     }
 
+    private var automaticCaptureInstruction: String {
+        "自动向下滚动中；滚一下滚轮或挪动鼠标即可接管，Esc 或“完成”收尾"
+    }
+
     private var manualCaptureInstruction: String {
-        UIElementDetector.isTrusted
-            ? "手动模式：上下滚动均可；Esc 或“完成”收尾"
-            : "手动模式：上下滚动均可；点“完成”收尾"
+        let finish = accessibilityTrusted ? "Esc 或“完成”收尾" : "点“完成”收尾"
+        guard !accessibilityTrusted, targetProcessID != nil else {
+            return "手动滚动：上下滚动均可；\(finish)"
+        }
+        return "未授权辅助功能，暂为手动滚动；点“授权自动滚动”开通自动，\(finish)"
     }
 
     private var manualReadyInstruction: String {
-        if !UIElementDetector.isTrusted {
-            return "手动滚动模式；点击“开始滚动”，随后在选区内上下滚动"
+        if targetProcessID == nil {
+            return "点击“开始滚动”，随后在选区内上下滚动"
         }
-        return "点击“开始滚动”，随后在选区内上下滚动（可切自动）"
+        if !accessibilityTrusted {
+            return "点击“开始滚动”后在选区内手动滚动；点“授权自动滚动”可开通自动滚动"
+        }
+        return "点击“开始滚动”，随后在选区内上下滚动"
     }
 
     private func activateTargetApplication() {
@@ -1537,17 +1801,41 @@ final class ScrollCaptureController {
         application.activate(options: [.activateAllWindows])
     }
 
+    /// 自动滚动期间每拍先看一眼：鼠标还在“锚区”里吗？
+    ///
+    /// 锚区 = 以选区中心为中心、每边最多 `automaticCursorAnchorRadius` 长、
+    /// 且不超出选区的矩形。落在里面就继续滚：手抖、触控板误触、点完按钮
+    /// 手还没停稳，都不该把刚点开的自动滚动打断；滚轮事件每拍都把光标
+    /// 按回中心，偏一点也不影响投递。挪出锚区 = 想去点别的地方（「完成」
+    /// 「暂停」都在选区外，或离中心足够远），必须先停手，否则鼠标会被
+    /// 反复拽回中心，连按钮都点不到。
+    private func automaticCursorLeftAnchor() -> Bool {
+        guard let center = targetRectCenter, let targetRect else { return false }
+        if let automaticCursorGraceUntil, Date() < automaticCursorGraceUntil { return false }
+        guard let location = CGEvent(source: nil)?.location else { return false }
+        let halfWidth = min(Self.automaticCursorAnchorRadius, targetRect.width / 2)
+        let halfHeight = min(Self.automaticCursorAnchorRadius, targetRect.height / 2)
+        return abs(location.x - center.x) > halfWidth || abs(location.y - center.y) > halfHeight
+    }
+
     private func prepareAutomaticCursor() {
-        guard originalCursorLocation == nil, let center = targetRectCenter else { return }
-        originalCursorLocation = CGEvent(source: nil)?.location
+        guard let center = targetRectCenter else { return }
+        if originalCursorLocation == nil {
+            originalCursorLocation = CGEvent(source: nil)?.location
+        }
         CGWarpMouseCursorPosition(center)
         if let displayID, CGDisplayHideCursor(displayID) == .success {
             cursorHiddenOnDisplay = displayID
         }
+        // 刚把光标按到选区中心：用户点完按钮手还在动很常见，给一小段宽限期，
+        // 否则下一拍就会把这点抖动当成“鼠标挪开了”而立刻停手。
+        automaticCursorGraceUntil = Date().addingTimeInterval(Self.automaticCursorGraceInterval)
     }
 
-    private func restoreAutomaticCursor() {
-        if let originalCursorLocation {
+    /// `restorePosition`：自动模式把光标挪走过，收尾时放回原处。用户主动接管
+    /// （滚轮、挪鼠标）时不放回——鼠标此刻就在用户手里，弹走只会碍事。
+    private func restoreAutomaticCursor(restorePosition: Bool = true) {
+        if restorePosition, let originalCursorLocation {
             CGWarpMouseCursorPosition(originalCursorLocation)
         }
         if let cursorHiddenOnDisplay {
@@ -1555,13 +1843,66 @@ final class ScrollCaptureController {
         }
         originalCursorLocation = nil
         cursorHiddenOnDisplay = nil
+        automaticCursorGraceUntil = nil
+    }
+
+    /// 飞书同款：自动滚动期间监听用户自己的滚轮。Rune 注入的事件带进程号和
+    /// 随机标记；再保险一道“发出后 0.2 秒内一律当回声”，三道一起把它筛掉。
+    private func installScrollTakeoverMonitor() {
+        removeScrollTakeoverMonitor()
+        let ownUserData = automaticScrollUserData
+        let ownProcessID = Int64(ProcessInfo.processInfo.processIdentifier)
+        scrollTakeoverMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            let cgEvent = event.cgEvent
+            let sourceProcessID = cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) ?? 0
+            let userData = cgEvent?.getIntegerValueField(.eventSourceUserData) ?? 0
+            let isContinuous = (cgEvent?.getIntegerValueField(.scrollWheelEventIsContinuous) ?? 0) != 0
+            let wheel1 = cgEvent?.getIntegerValueField(.scrollWheelEventDeltaAxis1) ?? 0
+            if sourceProcessID == ownProcessID || userData == ownUserData { return }
+            Task { @MainActor in
+                self?.handleUserScrollInput(wheel1: wheel1, isContinuous: isContinuous)
+            }
+        }
+    }
+
+    private func removeScrollTakeoverMonitor() {
+        if let scrollTakeoverMonitor { NSEvent.removeMonitor(scrollTakeoverMonitor) }
+        scrollTakeoverMonitor = nil
+    }
+
+    /// `wheel1` / `isContinuous` 是用户滚轮事件的原始数值。Rune 自己发的是
+    /// “像素单位、一拍固定点数”的非连续事件，回声窗口只拦这种一模一样的：
+    /// 真实滚轮（行单位）或触控板（连续事件）哪怕紧跟在自己那一拍后面，
+    /// 也不会被当成回声吞掉——否则拍子越快，用户的滚动越容易被忽略。
+    private func handleUserScrollInput(wheel1: Int64, isContinuous: Bool) {
+        guard mode == .automatic, isActive, !isFinishing else { return }
+        if let lastAutomaticScrollPostedAt, let lastPostedWheel1 = lastAutomaticScrollWheel1,
+           Date().timeIntervalSince(lastAutomaticScrollPostedAt) < Self.automaticScrollEchoWindow,
+           !isContinuous, wheel1 == lastPostedWheel1 {
+            return
+        }
+        Self.logger.notice("User scroll input took over automatic scrolling")
+        handScrollingBackToUser(reason: "检测到手动滚动，自动滚动已停止；点“自动滚动”可恢复")
+    }
+
+    /// 用户接管：停自动滚动、交还控制权，鼠标留在原地。最后一拍已发出的滚轮
+    /// 故意不在这里核销——留给手动模式的第一帧按指令距离引导配准
+    /// （见 captureNextFrame 的 guidedByPendingCommand）。
+    private func handScrollingBackToUser(reason: String) {
+        mode = .manual
+        isPaused = false
+        unchangedRounds = 0
+        mismatchRounds = 0
+        endVerificationAttempted = false
+        removeScrollTakeoverMonitor()
+        restoreAutomaticCursor(restorePosition: false)
+        statusMessage = reason
     }
 
     private func postAutomaticScroll(multiplier: Int32 = 1, step: Int32? = nil) {
         guard let center = targetRectCenter else { return }
-        let source = CGEventSource(stateID: .hidSystemState)
         guard let event = CGEvent(
-            scrollWheelEvent2Source: source,
+            scrollWheelEvent2Source: automaticScrollSource,
             units: .pixel,
             wheelCount: 1,
             wheel1: -(step ?? automaticScrollStep) * multiplier,
@@ -1573,8 +1914,11 @@ final class ScrollCaptureController {
         // 这种进程定向事件，界面会显示“自动滚动中”但页面位置始终不变。
         // 目标应用已在开始和恢复时激活，光标也已锁到选区中心，因此从 HID
         // 事件流投递，和真实触控板/鼠标滚动的命中路径一致。
+        // 实测：事件上的 location 就是最终落点——投递的同时光标也会被移到那里。
         event.post(tap: .cghidEventTap)
+        lastAutomaticScrollPostedAt = Date()
         let postedPoints = (step ?? automaticScrollStep) * multiplier
+        lastAutomaticScrollWheel1 = -Int64(postedPoints)
         automaticCommandedPointsSinceAnchor = min(
             Int32.max - postedPoints,
             automaticCommandedPointsSinceAnchor
@@ -1586,6 +1930,7 @@ final class ScrollCaptureController {
         automaticCommandedPointsSinceAnchor = 0
         unchangedRounds = 0
         mismatchRounds = 0
+        removeScrollTakeoverMonitor()
         restoreAutomaticCursor()
         activateTargetApplication()
         statusMessage = reason
@@ -1595,6 +1940,21 @@ final class ScrollCaptureController {
         let width: Int
         let height: Int
         let pixels: [UInt8]
+    }
+
+    /// 一拍耗时的分项记录。正式包里 `lap` 是空操作，不产生任何开销。
+    private struct StepProfiler {
+        private var mark = ContinuousClock.now
+        private var laps: [String] = []
+        mutating func lap(_ name: String) {
+            #if DEBUG
+            let now = ContinuousClock.now
+            let parts = mark.duration(to: now).components
+            laps.append("\(name)=\(parts.seconds * 1_000 + parts.attoseconds / 1_000_000_000_000_000)")
+            mark = now
+            #endif
+        }
+        var summary: String { laps.joined(separator: " ") }
     }
 
     private static func bodyIsStationaryIgnoringBorders(
@@ -1689,6 +2049,21 @@ final class ScrollCaptureController {
 
     func configureAuditImageOutput(to url: URL?) {
         auditOutputURL = url
+    }
+
+    /// 无人值守实测专用：--audit-scroll-step= / --audit-scroll-sleep= 临时覆盖
+    /// 步长和拍后等待。每个取值都要跑整页并与基准成品逐像素比对，一致才考虑
+    /// 写回默认值；正式包没有这两个开关，行为只由常量决定。
+    private func applyAuditOverrides() {
+        let arguments = ProcessInfo.processInfo.arguments
+        if let argument = arguments.first(where: { $0.hasPrefix("--audit-scroll-step=") }),
+           let step = Int32(argument.dropFirst("--audit-scroll-step=".count)), step > 0 {
+            automaticScrollStep = step
+        }
+        if let argument = arguments.first(where: { $0.hasPrefix("--audit-scroll-sleep=") }),
+           let milliseconds = UInt64(argument.dropFirst("--audit-scroll-sleep=".count)) {
+            automaticScrollSettleDelay = milliseconds > 0 ? .milliseconds(milliseconds) : .zero
+        }
     }
 
     private func writeAuditImage(_ image: CGImage, to url: URL) -> Bool {
@@ -1805,6 +2180,9 @@ final class ScrollCaptureController {
         #if DEBUG
         auditOutputURL = nil
         #endif
+        removeScrollTakeoverMonitor()
+        lastAutomaticScrollPostedAt = nil
+        lastAutomaticScrollWheel1 = nil
         mode = .manual
         isPaused = false
         isFinishing = false
@@ -1881,6 +2259,24 @@ final class ScrollCaptureStatusBarController {
         }
     }
 
+    #if DEBUG
+    /// 审计用：控制条面板设了 sharingType = .none（不让自己被截进长图），
+    /// 屏幕截图拍不到它；这里把它直接画成 PNG，用来肉眼核对排版。
+    func auditSnapshotControlBar(to path: String) {
+        for panel in panels {
+            guard let host = panel.contentView, host.frame.width >= 600 else { continue }
+            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { continue }
+            host.cacheDisplay(in: host.bounds, to: rep)
+            guard let png = rep.representation(using: .png, properties: [:]) else { continue }
+            try? FileManager.default.createDirectory(
+                atPath: (path as NSString).deletingLastPathComponent,
+                withIntermediateDirectories: true
+            )
+            try? png.write(to: URL(fileURLWithPath: path))
+        }
+    }
+    #endif
+
     private func resolvedScreen(_ preferred: NSScreen?, pointsRect: CGRect?) -> NSScreen? {
         if let pointsRect {
             let rect = Self.appKitRect(from: pointsRect)
@@ -1952,7 +2348,7 @@ final class ScrollCaptureStatusBarController {
     }
 
     private func showControls(anchoredTo target: CGRect, in screen: CGRect) {
-        let size = NSSize(width: 540, height: 54)
+        let size = NSSize(width: 620, height: 60)
         let x = min(max(target.maxX - size.width, screen.minX + 12), screen.maxX - size.width - 12)
         let preferredY = target.minY - size.height - 12
         let y = preferredY >= screen.minY + 8 ? preferredY : target.minY + 12
@@ -2102,25 +2498,45 @@ private struct ScrollCaptureLivePreviewView: View {
 
 private struct ScrollCaptureControlBarView: View {
     @State var controller: ScrollCaptureController
+    /// 「帮助」卡片：在同一块控制条里原地切换，不另开浮层——运行态浮层
+    /// 数量保持和飞书一致（预览 + 控制条）。开始滚动后自动收起。
+    @State private var showsHelp = false
 
     var body: some View {
+        Group {
+            if showsHelp, controller.isAwaitingStart {
+                helpCard
+            } else {
+                controls
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(width: 620, height: 58)
+        .runeGlassSurface(cornerRadius: 12, elevation: .floating)
+        .accessibilityElement(children: .contain)
+    }
+
+    private var controls: some View {
         HStack(spacing: 8) {
             // 状态文案并进控制条（飞书同款：运行态只有「预览 + 控制条」两块浮层，
-            // 原来单独飘着的那条状态提示就是多余的一块）
+            // 原来单独飘着的那条状态提示就是多余的一块）。最多两行：授权指引
+            // 这类长句子一行放不下，截断了用户就不知道该去哪里开权限。
             Text(controller.statusMessage)
                 .font(RuneFont.swiftUI(size: 11.5, weight: .semibold))
                 .foregroundStyle(Color.white.opacity(0.86))
-                .lineLimit(1)
+                .lineLimit(2)
                 .truncationMode(.tail)
-                .frame(maxWidth: 190, alignment: .leading)
+                .frame(maxWidth: 236, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityLabel(controller.statusMessage)
 
+            // 飞书的「自动滚动 / 停止自动滚动」胶囊：文字写的是点下去会发生什么。
             Button {
                 controller.toggleMode()
             } label: {
-                Label(controller.mode == .automatic ? "自动滚动" : "手动滚动", systemImage: controller.mode.systemImage)
+                Label(automaticScrollTitle, systemImage: ScrollCaptureMode.automatic.systemImage)
                     .font(RuneFont.swiftUI(size: 11, weight: .semibold))
-                    .foregroundStyle(controller.mode == .automatic ? RuneTheme.cyan : RuneTheme.textSecondary)
+                    .foregroundStyle(pillTint)
                     .padding(.horizontal, 10)
                     .frame(height: 32)
                     .background(
@@ -2128,7 +2544,8 @@ private struct ScrollCaptureControlBarView: View {
                     )
             }
             .buttonStyle(.plain)
-            .help(controller.mode == .automatic ? "切换为手动滚动" : "切换为自动滚动")
+            .help(automaticScrollHelp)
+            .accessibilityLabel(automaticScrollHelp)
 
             Spacer(minLength: 6)
 
@@ -2139,7 +2556,21 @@ private struct ScrollCaptureControlBarView: View {
                 .lineLimit(1)
                 .accessibilityLabel(counterText)
 
-            if !controller.isAwaitingStart {
+            if controller.isAwaitingStart {
+                // 飞书选区上「开始滚动截图」旁边就是「帮助」。只在开始前出现：
+                // 开始后这个位置让给暂停键，控制条宽度不变。
+                Button {
+                    showsHelp = true
+                } label: {
+                    Image(systemName: "questionmark")
+                        .font(RuneFont.swiftUI(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.78))
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+                .help("滚动截图帮助")
+                .accessibilityLabel("滚动截图帮助")
+            } else {
                 Button {
                     controller.togglePause()
                 } label: {
@@ -2190,10 +2621,60 @@ private struct ScrollCaptureControlBarView: View {
             .help(controller.isAwaitingStart ? "开始捕获滚动内容" : "完成并生成长图")
             .accessibilityLabel(controller.isAwaitingStart ? "开始滚动截图" : "完成滚动截图")
         }
-        .padding(.horizontal, 10)
-        .frame(width: 540, height: 52)
-        .runeGlassSurface(cornerRadius: 12, elevation: .floating)
-        .accessibilityElement(children: .contain)
+    }
+
+    /// 「帮助」卡片（飞书同款入口；三条提示是 Rune 自己的文案，写的都是 Rune
+    /// 的真实行为，说法参照飞书官方文档《录屏和滚动截图》对同一流程的描述：
+    /// 自动向下滚动 / 可改为自己滚 / 随时停止）。
+    private var helpCard: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(Array(helpTips.enumerated()), id: \.offset) { index, tip in
+                    Text("\(index + 1). \(tip)")
+                        .font(RuneFont.swiftUI(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.86))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 6)
+            Button {
+                showsHelp = false
+            } label: {
+                RuneTheme.compactButtonLabel("知道了", emphasized: true)
+            }
+            .buttonStyle(RuneTheme.RunePressStyle())
+            .help("收起帮助")
+            .accessibilityLabel("收起滚动截图帮助")
+        }
+    }
+
+    private var helpTips: [String] {
+        var tips: [String] = []
+        if controller.accessibilityTrusted {
+            tips.append("点「开始滚动」后页面会自动向下滚，滚到底自动停下")
+        } else {
+            tips.append("自动滚动需要「辅助功能」权限，点「授权自动滚动」去开启")
+        }
+        tips.append("想自己控制：滚一下滚轮，或把鼠标移出选区，就改回手动滚动")
+        tips.append("随时点右侧的完成按钮生成长图；点取消或按 Esc 退出")
+        return tips
+    }
+
+    /// 胶囊上的字 = 点下去会发生什么（飞书同款）。
+    private var automaticScrollTitle: String {
+        if controller.mode == .automatic { return "停止自动滚动" }
+        return controller.accessibilityTrusted ? "自动滚动" : "授权自动滚动"
+    }
+
+    private var automaticScrollHelp: String {
+        if controller.mode == .automatic { return "停止自动滚动，改为自己滚动" }
+        if controller.accessibilityTrusted { return "改为自动向下滚动页面" }
+        return "自动滚动需要「辅助功能」权限，点击去授权"
+    }
+
+    private var pillTint: Color {
+        controller.mode == .automatic ? RuneTheme.cyan : RuneTheme.textSecondary
     }
 
     /// 「N 段 · 高 XXX px」——预览里那块小胶囊的内容，挪到这里

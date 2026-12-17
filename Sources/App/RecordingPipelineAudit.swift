@@ -38,7 +38,8 @@ enum RecordingPipelineAudit {
                 on: NSScreen.main
             )
             let text = chosen.map { "面板已确认: 扬声器=\($0.captureSystemAudio) 麦克风=\($0.captureMicrophone) "
-                + "摄像头=\($0.captureCamera) 点击高亮=\($0.highlightMouseClicks) 格式=\($0.format.rawValue)" }
+                + "摄像头=\($0.captureCamera) 美颜=\($0.beautifyCamera) 镜像=\($0.mirrorCamera) "
+                + "背景虚化=\($0.blurCameraBackground) 点击高亮=\($0.highlightMouseClicks) 格式=\($0.format.rawValue)" }
                 ?? "面板被取消"
             try? text.write(toFile: outputPath, atomically: true, encoding: .utf8)
             NSApp.terminate(nil)

@@ -15,6 +15,12 @@ struct RecordingOptions: Equatable, Sendable {
     var captureMicrophone: Bool = false
     /// 摄像头：画中画，叠在录制画面右下角。
     var captureCamera: Bool = false
+    /// 摄像头画面的三个效果（飞书录屏同款）。默认全关：不擅自改动用户的样子。
+    /// 美颜 = 磨皮（降噪后与原图混合，保住五官和发丝）；镜像 = 左右翻转；
+    /// 背景虚化 = 人物分割后只把背景糊掉。
+    var beautifyCamera: Bool = false
+    var mirrorCamera: Bool = false
+    var blurCameraBackground: Bool = false
     /// 显示鼠标指针。
     var showCursor: Bool = true
     /// 鼠标点击高亮：点击处画一个圈（系统自带，不额外合成）。
@@ -29,6 +35,9 @@ struct RecordingOptions: Equatable, Sendable {
             captureSystemAudio: AppPreferences.recordingCaptureAudio,
             captureMicrophone: AppPreferences.recordingCaptureMicrophone,
             captureCamera: AppPreferences.recordingCaptureCamera,
+            beautifyCamera: AppPreferences.recordingBeautifyCamera,
+            mirrorCamera: AppPreferences.recordingMirrorCamera,
+            blurCameraBackground: AppPreferences.recordingBlurCameraBackground,
             showCursor: AppPreferences.recordingShowCursor,
             highlightMouseClicks: AppPreferences.recordingHighlightClicks,
             fps: AppPreferences.recordingFPS
@@ -41,6 +50,9 @@ struct RecordingOptions: Equatable, Sendable {
         AppPreferences.recordingCaptureAudio = captureSystemAudio
         AppPreferences.recordingCaptureMicrophone = captureMicrophone
         AppPreferences.recordingCaptureCamera = captureCamera
+        AppPreferences.recordingBeautifyCamera = beautifyCamera
+        AppPreferences.recordingMirrorCamera = mirrorCamera
+        AppPreferences.recordingBlurCameraBackground = blurCameraBackground
         AppPreferences.recordingShowCursor = showCursor
         AppPreferences.recordingHighlightClicks = highlightMouseClicks
         AppPreferences.recordingFPS = fps

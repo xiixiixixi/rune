@@ -53,7 +53,8 @@ final class RecordingSession: @unchecked Sendable {
         includeMicrophone: Bool,
         cameraProvider: CameraFrameProvider? = nil,
         clickTracker: MouseClickTracker? = nil,
-        clickMapping: CaptureFrameMapping? = nil
+        clickMapping: CaptureFrameMapping? = nil,
+        cameraEffects: RecordingFrameCompositor.CameraEffects = RecordingFrameCompositor.CameraEffects()
     ) throws {
         writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
 
@@ -110,7 +111,7 @@ final class RecordingSession: @unchecked Sendable {
         }
 
         if cameraProvider != nil || clickTracker != nil {
-            let compositor = RecordingFrameCompositor()
+            let compositor = RecordingFrameCompositor(cameraEffects: cameraEffects)
             compositor.prepare(width: width, height: height)
             self.compositor = compositor
         } else {

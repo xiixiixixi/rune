@@ -1,5 +1,7 @@
 import AppKit
 import CaptureKitSCK
+@preconcurrency import CoreImage
+import ImageIO
 import ScreenCaptureKit
 import SwiftUI
 
@@ -207,6 +209,135 @@ final class RuneDelegate: NSObject, NSApplicationDelegate {
                     "PASS: GIF=\(gifURL.lastPathComponent) frames=\(frameCount) "
                     + "size=\(width)x\(height) bytes=\(bytes ?? 0)"
                 )
+            }
+            return
+        }
+
+        // 摄像头画面效果离线验收（美颜 / 镜像 / 背景虚化）：不开摄像头，拿一张
+        // 现成的人像照片走真实的效果链，每种效果各出一张图，并量每帧耗时。
+        if let effectArg = ProcessInfo.processInfo.arguments.first(where: {
+            $0.hasPrefix("--audit-camera-effects=")
+        }) {
+            let sourcePath = String(effectArg.dropFirst("--audit-camera-effects=".count))
+            Task { @MainActor in
+                var lines: [String] = []
+                defer {
+                    try? lines.joined(separator: "\n").write(
+                        toFile: "/tmp/rune-camera-effects.txt",
+                        atomically: true,
+                        encoding: .utf8
+                    )
+                    NSApp.terminate(nil)
+                }
+                guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: sourcePath) as CFURL, nil),
+                      let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                    lines.append("FAIL: 读不出图片 \(sourcePath)")
+                    return
+                }
+                try? FileManager.default.createDirectory(
+                    atPath: "/tmp/rune-ui-audit",
+                    withIntermediateDirectories: true
+                )
+                let context = CIContext(options: [
+                    .workingColorSpace: NSNull(),
+                    .outputColorSpace: NSNull()
+                ])
+                // 走真实录制路径：1920×1080 的“屏幕帧” + 每帧一块新的摄像头缓冲
+                // （640×960，约等于网络摄像头的分辨率）。同一张图反复渲染，Core Image
+                // 会直接吃缓存（实测量出假的 0.2 ms），所以计时必须每帧换一块缓冲。
+                let screenWidth = 1920
+                let screenHeight = 1080
+                func makeBuffer(
+                    width: Int,
+                    height: Int,
+                    drawing: (CGContext) -> Void
+                ) -> CVPixelBuffer? {
+                    var buffer: CVPixelBuffer?
+                    let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary
+                    guard CVPixelBufferCreate(
+                        nil, width, height, kCVPixelFormatType_32BGRA, attributes, &buffer
+                    ) == kCVReturnSuccess, let buffer else { return nil }
+                    CVPixelBufferLockBaseAddress(buffer, [])
+                    defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+                    guard let base = CVPixelBufferGetBaseAddress(buffer),
+                          let cg = CGContext(
+                              data: base,
+                              width: width,
+                              height: height,
+                              bitsPerComponent: 8,
+                              bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                              space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+                                  | CGBitmapInfo.byteOrder32Little.rawValue
+                          ) else { return nil }
+                    // 不用翻转：位图上下文原点在左下，图像顶行落在 y 最大处，
+                    // 而像素缓冲第 0 行正好就是画面最上面一行，方向天然一致。
+                    drawing(cg)
+                    return buffer
+                }
+                guard let screen = makeBuffer(width: screenWidth, height: screenHeight, drawing: { cg in
+                    cg.setFillColor(CGColor(red: 0.16, green: 0.17, blue: 0.19, alpha: 1))
+                    cg.fill(CGRect(x: 0, y: 0, width: screenWidth, height: screenHeight))
+                    cg.setFillColor(CGColor(red: 0.93, green: 0.94, blue: 0.96, alpha: 1))
+                    cg.fill(CGRect(x: 120, y: 120, width: 900, height: 640))
+                }) else {
+                    lines.append("FAIL: 分配不出屏幕缓冲")
+                    return
+                }
+                var cameraFrames: [CVPixelBuffer] = []
+                for _ in 0..<31 {
+                    guard let buffer = makeBuffer(width: 640, height: 960, drawing: { cg in
+                        cg.draw(cgImage, in: CGRect(x: 0, y: 0, width: 640, height: 960))
+                    }) else {
+                        lines.append("FAIL: 分配不出摄像头缓冲")
+                        return
+                    }
+                    cameraFrames.append(buffer)
+                }
+                let cases: [(name: String, effects: RecordingFrameCompositor.CameraEffects)] = [
+                    ("original", RecordingFrameCompositor.CameraEffects()),
+                    ("mirror", RecordingFrameCompositor.CameraEffects(mirror: true)),
+                    ("bokeh", RecordingFrameCompositor.CameraEffects(blurBackground: true)),
+                    ("beauty", RecordingFrameCompositor.CameraEffects(beautify: true)),
+                    (
+                        "all",
+                        RecordingFrameCompositor.CameraEffects(
+                            beautify: true, mirror: true, blurBackground: true
+                        )
+                    ),
+                ]
+                // 画中画小窗在合成帧里的位置（Core Image 坐标：原点在左下）。
+                let bubbleRect = CGRect(x: 1441.6, y: 56, width: 422.4, height: 316.8)
+                for item in cases {
+                    let compositor = RecordingFrameCompositor(cameraEffects: item.effects)
+                    compositor.prepare(width: screenWidth, height: screenHeight)
+                    // 预热一帧：滤镜首次编译、分割模型加载不摊进每帧耗时。
+                    _ = compositor.render(screen: screen, camera: cameraFrames[0])
+                    let started = Date()
+                    var lastFrame: CVPixelBuffer?
+                    for index in 1...30 {
+                        lastFrame = compositor.render(screen: screen, camera: cameraFrames[index])
+                    }
+                    let perFrame = Date().timeIntervalSince(started) * 1000 / 30
+                    guard let lastFrame,
+                          let bubble = context.createCGImage(CIImage(cvPixelBuffer: lastFrame), from: bubbleRect) else {
+                        lines.append("FAIL: \(item.name) 渲染失败")
+                        continue
+                    }
+                    let url = URL(fileURLWithPath: "/tmp/rune-ui-audit/camera-effect-\(item.name).png")
+                    guard let destination = CGImageDestinationCreateWithURL(
+                        url as CFURL, "public.png" as CFString, 1, nil
+                    ) else {
+                        lines.append("FAIL: \(item.name) 写不出 PNG")
+                        continue
+                    }
+                    CGImageDestinationAddImage(destination, bubble, nil)
+                    CGImageDestinationFinalize(destination)
+                    lines.append(
+                        "\(item.name): \(String(format: "%.1f", perFrame)) ms/帧（整帧合成）→ \(url.path)"
+                    )
+                }
+                lines.append("PASS")
             }
             return
         }
@@ -469,14 +600,33 @@ final class RuneDelegate: NSObject, NSApplicationDelegate {
                         if capturesFullPage {
                             controller.configureAuditImageOutput(to: auditImageURL)
                         }
-                        // 滚动截图默认手动模式（用户自己滚）；无人值守的审计
-                        // 需要自动注入滚轮，显式切换一次。
+                        // 已授权辅助功能时默认就是自动滚动（飞书同款）；没授权才会
+                        // 是手动，无人值守的审计在这里显式切一次自动。
                         if controller.mode != .automatic {
                             controller.toggleMode()
                         }
+                        if auditArguments.contains("--audit-scroll-idle") {
+                            // 只停在「开始滚动」之前：控制条留 9 秒就退出，不开始捕获，
+                            // 供外部截图核对控制条和「帮助」卡片（浮层不进屏幕截图，
+                            // 所以由这里把控制条自己画出来；外部在 3 秒前后点「?」）。
+                            try? await Task.sleep(for: .seconds(2))
+                            ScrollCaptureStatusBarController.shared.auditSnapshotControlBar(
+                                to: "/tmp/rune-ui-audit/scroll-bar.png")
+                            try? await Task.sleep(for: .seconds(3))
+                            ScrollCaptureStatusBarController.shared.auditSnapshotControlBar(
+                                to: "/tmp/rune-ui-audit/scroll-help.png")
+                            try? await Task.sleep(for: .seconds(3))
+                            try? await Task.sleep(for: .seconds(9))
+                            controller.cancel()
+                            writeProgressReport(final: true)
+                            NSApp.terminate(nil)
+                            return
+                        }
                         await controller.beginCapture()
                         if capturesFullPage {
-                            let maximumChecks = usesScrollFixture ? 360 : 150
+                            // 整页跑完可能要两三分钟（1.9 万像素的页面约 130 多拍），
+                            // 无人值守验收的等待上限必须盖得住，否则跑到一半就被取消。
+                            let maximumChecks = usesScrollFixture ? 360 : 600
                             for _ in 0..<maximumChecks where controller.isActive {
                                 if usesScrollFixture && controller.mode == .manual { break }
                                 try? await Task.sleep(for: .milliseconds(500))

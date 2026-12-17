@@ -385,7 +385,8 @@ final class ScreenRecordingManager: NSObject {
             includeMicrophone: effectiveOptions.captureMicrophone,
             cameraProvider: camera,
             clickTracker: clickTracker,
-            clickMapping: clickMapping
+            clickMapping: clickMapping,
+            cameraEffects: RecordingFrameCompositor.CameraEffects(options: effectiveOptions)
         )
 
         guard await recordingSession.startWriting() else {
