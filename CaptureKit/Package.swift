@@ -23,7 +23,28 @@ let package = Package(
         .library(name: "CaptureKitSCK", targets: ["CaptureKitSCK"])
     ],
     targets: [
-        .target(name: "CaptureKit"),
+        // OpenCV 静态库（飞书同款长截图内核的依赖）：由 Scripts/build-opencv.sh 生成，
+        // 只含 core / imgproc / features2d / flann 四个模块，双架构。
+        .binaryTarget(
+            name: "OpenCV",
+            path: "Vendor/OpenCV.xcframework"
+        ),
+        // 长截图拼接内核（C++，接口见 include/CKFeatureStitch.h）：把 OpenCV 隔离在这个
+        // target 里，Swift 侧只看到一个纯 C 接口。
+        .target(
+            name: "CaptureKitCV",
+            dependencies: ["OpenCV"],
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedFramework("Accelerate"),
+                // OpenCV 的 core 读写文件时用到系统自带的压缩库。
+                .linkedLibrary("z")
+            ]
+        ),
+        .target(
+            name: "CaptureKit",
+            dependencies: ["CaptureKitCV"]
+        ),
         // SCK 单帧截图引擎单独成 target：把 ScreenCaptureKit 依赖隔离在此处，
         // 使纯逻辑的 CaptureKit 仍可在无屏幕权限环境下用 `swift test` 独立验证。
         .target(

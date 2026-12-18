@@ -109,6 +109,19 @@ final class ScrollCaptureController {
     private var automaticCommandedPointsSinceAnchor: Int32 = 0
     private var lastUnchangedWasExact = false
     private var lastMismatchHadStationaryBody = false
+    /// 飞书同款特征引擎（ORB 特征点配对）。参考帧 = 上一张被接受的画面；
+    /// `featureAnchor` 记着它是从哪张原始帧建出来的，对得上就直接复用算好的特征点。
+    private let featureStitcher = ScrollFeatureStitcher()
+    private var featureAnchor: (image: CGImage, content: CGImage, frame: ScrollFeatureStitcher.Frame)?
+    /// 手动模式没有指令步长，拿最近一次被接受的位移当下一帧的先验（周期版式打破平局用）。
+    private var lastFeatureRows: Int?
+    /// 自动滚动在页尾只挪了不到门槛的量：记下第一次看到的行数和时间。过一会儿还停在
+    /// 同一位置，就是真的「最后半步」；弹回去了（画面和参考帧相同）就作废。
+    private var pendingSmallStep: (rows: Int, firstSeen: ContinuousClock.Instant)?
+    /// 最后半步被重复条带闸门拦下过（页尾是空白边距时会发生）：这个锚点不再重试。
+    private var smallStepBlocked = false
+    /// 刚拼进去的就是页尾最后半步：到底确认流程接着原来的时间线走，不重来。
+    private var pageEndStepAppended = false
     /// 控制条据此显示「自动滚动」还是「授权自动滚动」。手动轮询时刷新，
     /// 用户从系统设置授权回来后按钮文字立刻跟上。
     private(set) var accessibilityTrusted = UIElementDetector.isTrusted
@@ -271,6 +284,10 @@ final class ScrollCaptureController {
             // 首帧抓取期间用户仍可按 Esc；若已取消，不得把迟到的帧重新写回状态。
             guard isActive else { return }
             previousImage = first.image
+            featureAnchor = nil
+            pendingSmallStep = nil
+            smallStepBlocked = false
+            lastFeatureRows = nil
             fixedBandsLocked = false
             fixedTopPx = 0
             fixedBottomPx = 0
@@ -346,6 +363,10 @@ final class ScrollCaptureController {
             stickyHeaderSamplesTaken = 0
             lastSampledScrollRows = nil
             lastScrollDirection = nil
+            featureAnchor = nil
+            pendingSmallStep = nil
+            smallStepBlocked = false
+            lastFeatureRows = nil
             scaleFactor = first.scaleFactor
             displayID = first.displayID
             capturedFrameCount = 1
@@ -526,6 +547,9 @@ final class ScrollCaptureController {
         lastScrollDirection = .down
         automaticCommandedPointsSinceAnchor = 0
         lastUnchangedWasExact = false
+        lastFeatureRows = nil
+        pendingSmallStep = nil
+        smallStepBlocked = false
         activateTargetApplication()
         installScrollTakeoverMonitor()
         if isAwaitingStart {
@@ -582,7 +606,12 @@ final class ScrollCaptureController {
                 if retryWithoutScrolling {
                     // 失配后的重看给页面留出收尾时间；只是“上一拍没动”的原地
                     // 再看不用等那么久（停稳探测自己有起步窗口）。
-                    try? await Task.sleep(for: .milliseconds(self.unchangedRounds > 0 ? 60 : 280))
+                    // 等待里带一点随机量：页面动画若是周期性的（轮播、闪烁），固定节拍的重试
+                    // 可能每次都撞在同一个相位上，一遍遍得到同一个失败结果（实测动画页卡了
+                    // 三分钟）；错开相位，下一次抓到的画面就不一样了。
+                    try? await Task.sleep(for: .milliseconds(
+                        self.unchangedRounds > 0 ? Int.random(in: 50...130) : Int.random(in: 240...320)
+                    ))
                 } else {
                         // 滚轮事件落在光标处，所以每一拍都会把光标按回选区中心。
                         // 用户把鼠标挪开 = 想自己来：必须先停手，否则鼠标会被
@@ -595,13 +624,16 @@ final class ScrollCaptureController {
                         self.postAutomaticScroll()
                         try? await Task.sleep(for: self.automaticScrollSettleDelay)
                     }
-                    // capcap 式稳定门：连续两次抓帧字节签名完全相同才算停稳
-                    // （平滑滚动/懒加载期间只观察不拼接）。
+                    // 飞书同款「连续取帧、逐帧拼接」：发完滚轮马上抓帧交给特征引擎
+                    // （它逐像素核验位移），画面落到终点就直接拼，不再干等「停稳」；
+                    // 页面没响应、还在动画中途、对不上时才退回稳定门（captureSettledFrame）。
+                    // 调试包用 --audit-scroll-sleep= 固定等待时关掉这条快路，方便对照实测。
                     let settleStarted = ContinuousClock.now
-                    let stabilized = await self.captureSettledFrame(previous: self.previousImage)
+                    let optimistic = self.automaticScrollSettleDelay == .zero
+                    let stabilized = optimistic ? nil : await self.captureSettledFrame(previous: self.previousImage)
                     let settleEnded = ContinuousClock.now
                     guard !Task.isCancelled, self.isActive else { break }
-                    result = await self.captureNextFrame(stabilized: stabilized)
+                    result = await self.captureNextFrame(stabilized: stabilized, optimistic: optimistic)
                     // 每拍的耗时拆解：等画面停稳用了多久、配准拼接用了多久，
                     // 提速只动这两段里真正慢的那一段。
                     Self.logger.debug(
@@ -624,9 +656,15 @@ final class ScrollCaptureController {
                     self.hasObservedGrowth = true
                     self.unchangedRounds = 0
                     self.mismatchRounds = 0
-                    self.endVerificationAttempted = false
-                    endVerificationStartedAt = nil
-                    endVerificationProbeCount = 0
+                    if self.pageEndStepAppended {
+                        // 页尾最后半步是在到底确认期间拼进去的（位置已经停稳 0.7 秒）：
+                        // 确认流程接着原来的时间线走完，省掉重来一遍的一秒多。
+                        self.pageEndStepAppended = false
+                    } else {
+                        self.endVerificationAttempted = false
+                        endVerificationStartedAt = nil
+                        endVerificationProbeCount = 0
+                    }
 
                 case .unchanged:
                     self.mismatchRounds = 0
@@ -673,12 +711,13 @@ final class ScrollCaptureController {
                             self.statusMessage = "正在确认是否已到底部…"
                         } else {
                             // 懒加载可能在当前视口下方追加内容，画面不会
-                            // 自动跟着滚动。等待期间最多补四次小步探测，
-                            // 每次先观察结果，绝不连发滚轮。
+                            // 自动跟着滚动。等待期间最多补三次小步探测
+                            // （每 0.6 秒一次），每次先观察结果，绝不连发滚轮；
+                            // 2.4 秒内画面一直没动就收工（旧值 1 秒一次、等满 4 秒）。
                             let elapsed = endVerificationStartedAt.map {
                                 Date().timeIntervalSince($0)
                             } ?? 0
-                            let nextProbeTime = Double(endVerificationProbeCount + 1) * 1.0
+                            let nextProbeTime = Double(endVerificationProbeCount + 1) * 0.6
                             if endVerificationProbeCount < 3, elapsed >= nextProbeTime {
                                 self.postAutomaticScroll()
                                 endVerificationProbeCount += 1
@@ -686,7 +725,7 @@ final class ScrollCaptureController {
                                 self.statusMessage = "正在检查页面下方是否有新内容…"
                                 continue
                             }
-                            if endVerificationProbeCount >= 3, elapsed >= 4.0 {
+                            if endVerificationProbeCount >= 3, elapsed >= 2.4 {
                                 await self.stop()
                                 return
                             }
@@ -1081,11 +1120,34 @@ final class ScrollCaptureController {
         return images
     }
 
+    /// 一次位移测量的结论（全分辨率有符号行数）。
+    private struct DisplacementEstimate {
+        /// nil = 相邻帧证据冲突（失配）。
+        var rows: Int? = nil
+        /// 位移来自长图尾部重锚：自带无歧义校验，不受指令步长上限约束。
+        var recoveredFromTail = false
+        /// 上一锚帧被动画弄脏、而画面其实没动：调用方换上干净帧并按「未变」处理。
+        var anchorWasDirty = false
+        /// 指令步长上限（全分辨率行）；nil = 不设上限。
+        var maximumRows: Int? = nil
+        /// 旧引擎的配准值，供自动模式的「向上位移纠正」使用。
+        var visionRows: Int? = nil
+        /// 位移已由特征引擎在原始分辨率上逐像素核验，不必再用旧引擎复核。
+        var verifiedByFeatures = false
+    }
+
     private func captureNextFrame(
         stabilized: CGImage? = nil,
-        allowWhileFinishing: Bool = false
+        allowWhileFinishing: Bool = false,
+        optimistic: Bool = false,
+        featureHint: (reference: ScrollFeatureStitcher.Frame, frame: ScrollFeatureStitcher.Frame, report: ScrollFeatureStitcher.Report)? = nil
     ) async -> FrameCaptureResult {
         guard let targetRect, let previousImage, var tracker else { return .failed }
+        if optimistic {
+            return await optimisticCapture(
+                targetRect: targetRect, previousImage: previousImage, allowWhileFinishing: allowWhileFinishing
+            )
+        }
         lastMismatchHadStationaryBody = false
         var provisionalFixedBands = false
         var acceptedFixedBands = false
@@ -1116,27 +1178,20 @@ final class ScrollCaptureController {
             } else {
                 nextImage = try await engine.capture(.region(targetRect)).image
             }
-            // 手动轮询可能在抓帧的 await 期间遇到“完成/取消”。旧轮询
+            // 手动轮询可能在抓帧或后台比对的 await 期间遇到“完成/取消”。旧轮询
             // 不得与收尾补帧同时推进同一张图；只有 stop 自己的补帧例外。
-            guard allowWhileFinishing
-                ? isFinishing
-                : (isActive && !isFinishing && !Task.isCancelled) else { return .failed }
+            func stillRunning() -> Bool {
+                allowWhileFinishing
+                    ? isFinishing
+                    : (isActive && !isFinishing && !Task.isCancelled)
+            }
+            guard stillRunning() else { return .failed }
             guard nextImage.width == previousImage.width,
                   nextImage.height == previousImage.height else {
                 statusMessage = "画面尺寸发生变化，请保持窗口大小不变"
                 return .mismatch
             }
-            guard let previousFullGray = Self.grayscale(previousImage),
-                  let currentFullGray = Self.grayscale(nextImage) else { return .failed }
-            profiler.lap("grayFull")
-            // 文档在视口下方增长时，正文主体没动；可能只有底缘
-            // 露出新卡片的一小条，也可能只有右侧滚动条改变。
-            // 仅这种失配才允许“到底确认”补滚。
-            lastMismatchHadStationaryBody = Self.bodyIsStationaryIgnoringBorders(
-                previous: previousFullGray,
-                current: currentFullGray
-            )
-            profiler.lap("bodyStat")
+            profiler.lap("capture")
             // "画面看起来一样"而不是"逐字节一样"：动画页滚到底时，两帧只有
             // 红点/轮播在变，用旧的逐字节判据会永远认不出"已经到底"，
             // 只能甩一句"页面持续变化"让用户自己点完成。
@@ -1146,6 +1201,8 @@ final class ScrollCaptureController {
             // 只在第一段内容尚未拼入时确定固定栏。一旦改变视口高度，既有
             // 区间坐标就会失效，所以不能在截到一半后再重新裁切。
             if !fixedBandsLocked {
+                guard let previousFullGray = Self.grayscale(previousImage),
+                      let currentFullGray = Self.grayscale(nextImage) else { return .failed }
                 let candidateBands = ScrollFixedBandDetector.detect(
                     previous: previousFullGray.pixels,
                     current: currentFullGray.pixels,
@@ -1169,177 +1226,95 @@ final class ScrollCaptureController {
             profiler.lap("fixedBands")
             guard let previousContent = contentImage(previousImage),
                   let currentContent = contentImage(nextImage) else { return .failed }
-            let previousGray: GrayImage
-            let currentGray: GrayImage
-            // 粗尺度（192 宽）覆盖面大、速度快；细尺度（480 宽）量化误差小。
-            // 两级配合用：粗解找不到重叠时由细尺度整体重找，粗解有解时由细尺度
-            // 窄窗精修。位移一律以**细尺度行**表达，下游换算统一用细尺度行高。
-            guard let previousCoarseGray = Self.grayscale(
-                    previousContent, width: Self.coarseGrayWidth
-                ),
-                  let currentCoarseGray = Self.grayscale(
-                    currentContent, width: Self.coarseGrayWidth
-                ),
-                  let previousFineGray = Self.grayscale(
-                    previousContent, width: Self.fineGrayWidth
-                ),
-                    let currentFineGray = Self.grayscale(
-                        currentContent, width: Self.fineGrayWidth
-                ) else {
+            // 细尺度（480 宽）灰度图：重复条带闸门的行向量取自它。
+            guard let currentGray = Self.grayscale(currentContent, width: Self.fineGrayWidth) else {
                 return .failed
             }
-            profiler.lap("gray4")
-            previousGray = previousFineGray
-            currentGray = currentFineGray
+            let coarseGrayHeight = max(16, Int((
+                CGFloat(currentContent.height) * CGFloat(min(Self.coarseGrayWidth, currentContent.width))
+                    / CGFloat(currentContent.width)
+            )))
+            profiler.lap("grayFine")
 
-            // 两套方法独立测量位移。重复卡片能让图像配准锁到另一个周期，
-            // 所以即便它给出了数字，也要用灰度分区投票及重叠区得分核对。
-            let visionRows = visionNewContentRows(
-                previous: previousContent,
-                current: currentContent
-            )
-            profiler.lap("vision")
+            // 自动滚动有明确的滚轮距离：既拿来引导配准（周期卡片可能让算法误选
+            // 远处的另一张相似卡片），也拿来封顶（指令距离的 1.8 倍）。刚接管的那一帧
+            // 还叠加了用户自己滚的那一下，距离不可知，放宽到画面高度的 85%
+            // （再大就没有足够重叠可配准了）。
             let commandedPoints = automaticCommandedPointsSinceAnchor > 0
                 ? automaticCommandedPointsSinceAnchor : automaticScrollStep
-            let commandedGrayRows = max(2, Int((
-                CGFloat(commandedPoints) * scaleFactor
-                    / CGFloat(currentContent.height)
-                    * CGFloat(currentCoarseGray.height)
-            ).rounded()))
-            let preferredOffset = mode == .automatic || guidedByPendingCommand
-                ? (automaticCommandedPointsSinceAnchor > 0
-                    ? commandedGrayRows : lastSampledScrollRows ?? commandedGrayRows)
-                : nil
-            // 自动滚动有明确的滚轮距离。周期卡片可能让配准算法误选
-            // 远处的另一张相似卡片；这种“大跳跃”必须停下，而非拼接。
-            // 引导范围：自动滚动按指令距离的 1.8 倍封顶；刚接管的那一帧还叠加了
-            // 用户自己滚的那一下，距离不可知，放宽到画面高度的 85%（再大就没有
-            // 足够重叠可配准了）。
-            let maximumAutomaticGrayRows = mode == .automatic
-                ? min(currentGray.height - 1, max(3, Int((Double(commandedGrayRows) * 1.8).rounded(.up))))
-                : (guidedByPendingCommand
-                    ? min(currentGray.height - 1, Int(Double(currentGray.height) * 0.85))
-                    : nil)
-            let grayMatch = ScrollOverlapDetector.detectScrollTwoScale(
-                coarsePrevious: ScrollGrayFrame(
-                    pixels: previousCoarseGray.pixels,
-                    width: previousCoarseGray.width,
-                    height: previousCoarseGray.height
-                ),
-                coarseCurrent: ScrollGrayFrame(
-                    pixels: currentCoarseGray.pixels,
-                    width: currentCoarseGray.width,
-                    height: currentCoarseGray.height
-                ),
-                finePrevious: ScrollGrayFrame(
-                    pixels: previousFineGray.pixels,
-                    width: previousFineGray.width,
-                    height: previousFineGray.height
-                ),
-                fineCurrent: ScrollGrayFrame(
-                    pixels: currentFineGray.pixels,
-                    width: currentFineGray.width,
-                    height: currentFineGray.height
-                ),
-                preferredOffset: preferredOffset,
-                preferredDirection: mode == .automatic ? (lastScrollDirection ?? .down) : nil,
-                maximumOffset: maximumAutomaticGrayRows
-            )
-            profiler.lap("grayDetect")
-            let visionScore: Double? = visionRows.flatMap { rows in
-                let grayRows = max(1, Int((
-                    Double(abs(rows)) / Double(currentContent.height)
-                        * Double(currentGray.height)
-                ).rounded()))
-                return ScrollOverlapDetector.scoreOffset(
-                    previous: previousGray.pixels,
-                    current: currentGray.pixels,
-                    width: previousGray.width,
-                    height: previousGray.height,
-                    offsetRows: grayRows,
-                    direction: rows >= 0 ? .down : .up
-                )
-            }
-            profiler.lap("visionScore")
-            #if DEBUG
-            // 仲裁诊断：两路证据分歧时，把各自假设的重叠区得分（越小越可信）
-            // 一起打出来，用来校准分歧规则，而不是凭一两次现象拍脑袋。
-            if let visionRows, let grayMatch, grayMatch.offsetRows > 0 {
-                let voteFull = max(1, Int((
-                    Double(grayMatch.offsetRows) / Double(currentGray.height)
-                        * Double(currentContent.height)
-                ).rounded())) * (grayMatch.direction == .down ? 1 : -1)
-                let agreement = max(6, currentContent.height * 6 / 100)
-                if (voteFull > 0) != (visionRows > 0)
-                    || abs(abs(voteFull) - abs(visionRows)) > agreement {
-                    func hypothesisScore(_ candidate: Int) -> Double {
-                        let rows = max(1, Int((
-                            Double(abs(candidate)) / Double(currentContent.height)
-                                * Double(currentGray.height)
-                        ).rounded()))
-                        return ScrollOverlapDetector.scoreOffset(
-                            previous: previousGray.pixels,
-                            current: currentGray.pixels,
-                            width: previousGray.width,
-                            height: previousGray.height,
-                            offsetRows: rows,
-                            direction: candidate > 0 ? .down : .up
-                        ) ?? -1
-                    }
-                    Self.logger.debug(
-                        "Arbitration disagreement vision=\(visionRows, privacy: .public) visionScore=\(visionScore ?? -1, privacy: .public) vote=\(voteFull, privacy: .public) voteScore=\(grayMatch.score, privacy: .public) voteOverlap=\(hypothesisScore(voteFull), privacy: .public) visionOverlap=\(hypothesisScore(visionRows), privacy: .public)"
-                    )
-                }
-            }
-            #endif
-            var recoveredFromTail = false
-            let resolvedDisplacement = ScrollDisplacementResolver.resolve(
-                visionRows: visionRows,
-                grayMatch: grayMatch,
-                visionHypothesisScore: visionScore,
-                grayHeight: currentGray.height,
-                fullHeight: currentContent.height
-            )
-            profiler.lap("resolve")
-            var displacement: Int
-            if let resolvedDisplacement {
-                displacement = resolvedDisplacement
-            } else if let recovered = recoverDisplacementFromStitchedTail(
-                previousGray: previousGray,
-                currentGray: currentGray,
-                currentContent: currentContent
+            let commandedFullRows = max(1, Int((CGFloat(commandedPoints) * scaleFactor).rounded()))
+            let guided = mode == .automatic || guidedByPendingCommand
+            let expectedRows = guided ? commandedFullRows : (lastFeatureRows ?? 0)
+            let maximumRows: Int? = mode == .automatic
+                ? max(3, Int((Double(commandedFullRows) * 1.8).rounded(.up)))
+                : (guidedByPendingCommand ? Int(Double(currentContent.height) * 0.85) : nil)
+
+            // ① 特征引擎（飞书同款：和上一张被接受的画面找特征点、配对，只认竖直位移，
+            //    再回到原始分辨率逐像素核验）。
+            var estimate = DisplacementEstimate()
+            var featureFrame: ScrollFeatureStitcher.Frame?
+            var featureReport: ScrollFeatureStitcher.Report?
+            var viaSmallStep = false
+            if let featureHint,
+               let reference = featureReferenceFrame(
+                   previousImage: previousImage, previousContent: previousContent
+               ), reference === featureHint.reference {
+                // 快路已经比对过这一帧（参考帧没换）：直接用结论，不重复找特征点。
+                featureFrame = featureHint.frame
+                featureReport = featureHint.report
+                estimate = DisplacementEstimate(rows: featureHint.report.rows ?? 0, maximumRows: maximumRows)
+                estimate.verifiedByFeatures = true
+            } else if let reference = featureReferenceFrame(
+                previousImage: previousImage, previousContent: previousContent
             ) {
-                // 相邻帧证据冲突：先试长图尾部重锚（上一帧可能只是被
-                // 动画/惯性弄脏），救得回来就不进入失配流程。
-                Self.logger.notice(
-                    "Recovered displacement from stitched tail rows=\(recovered, privacy: .public)"
+                let measurement = await featureMeasure(
+                    reference: reference, currentContent: currentContent, expectedRows: expectedRows
                 )
-                if recovered == 0 {
-                    // 画面其实没动，只是上一锚帧脏了：换上干净帧再走未变流程。
-                    self.previousImage = nextImage
+                guard stillRunning() else { return .failed }
+                switch measurement {
+                case .unchanged:
+                    lastUnchangedWasExact = true
+                    // 画面回到了参考帧的位置：刚才那一小步是到底后的回弹，作废。
+                    pendingSmallStep = nil
                     return .unchanged
+                case .moved(let frame, let report):
+                    featureFrame = frame
+                    featureReport = report
+                    estimate = DisplacementEstimate(rows: report.rows ?? 0, maximumRows: maximumRows)
+                    estimate.verifiedByFeatures = true
+                case .inconclusive:
+                    break
                 }
-                recoveredFromTail = true
-                displacement = recovered
-            } else {
-                Self.logger.notice(
-                    "Conflicting scroll evidence vision=\(visionRows ?? 0, privacy: .public) gray=\(grayMatch?.offsetRows ?? -1, privacy: .public) score=\(visionScore ?? -1, privacy: .public)"
-                )
-                return .mismatch
             }
-            // 尾部重锚得到的位移不经过“指令步长上限”：该上限防的是相邻帧
-            // 配准在周期卡片上跳周期，而尾部锚定自带无歧义校验，直接信分数。
-            if let maximumAutomaticGrayRows, !recoveredFromTail {
-                // 上限是**粗尺度行**（两级检测的输入口径），换算回全分辨率
-                // 必须用粗尺度行高；误用细尺度行高会把上限压掉一半，
-                // 正常的滚动位移反而被判成"超出滚动距离"。
-                let maximumFullRows = Int((
-                    Double(maximumAutomaticGrayRows) / Double(currentCoarseGray.height)
-                        * Double(currentContent.height)
-                ).rounded(.up))
-                guard abs(displacement) <= maximumFullRows else {
+            profiler.lap("feature")
+
+            // ② 后备：特征点不够用（或画面在缩放）时，才动用旧引擎
+            //    （逐行比像素投票 + Vision 配准 + 仲裁），它自带尾部重锚自愈。
+            if estimate.rows == nil, !estimate.anchorWasDirty {
+                estimate = legacyEstimate(
+                    previousImage: previousImage,
+                    previousContent: previousContent,
+                    currentImage: nextImage,
+                    currentContent: currentContent,
+                    guidedByPendingCommand: guidedByPendingCommand
+                )
+                profiler.lap("legacy")
+            }
+
+            if estimate.anchorWasDirty {
+                // 画面其实没动，只是上一锚帧脏了：换上干净帧，参考帧随之重建。
+                self.previousImage = nextImage
+                featureAnchor = nil
+                pendingSmallStep = nil
+                smallStepBlocked = false
+                return .unchanged
+            }
+            guard var displacement = estimate.rows else { return .mismatch }
+            // 指令步长上限防的是相邻帧配准在周期卡片上跳周期。
+            if let maximumRows = estimate.maximumRows, !estimate.recoveredFromTail {
+                guard abs(displacement) <= maximumRows else {
                     Self.logger.notice(
-                        "Automatic scroll displacement exceeded commanded range rows=\(displacement, privacy: .public) max=\(maximumFullRows, privacy: .public)"
+                        "Automatic scroll displacement exceeded commanded range rows=\(displacement, privacy: .public) max=\(maximumRows, privacy: .public)"
                     )
                     return .mismatch
                 }
@@ -1351,22 +1326,20 @@ final class ScrollCaptureController {
             // 实测 240 点步长撞上 482 点周期的页面：配准说下移 240，投票说上移
             // 228，仲裁信了投票，整页悄悄吞掉 468 像素。配准方向对、量级又对得上
             // 就采信配准；对不上宁可判失配重来，也绝不倒着拼。
+            // 特征引擎本来就拿指令步长打破周期平局，它仍报「向上」说明画面证据
+            // 压根不支持向下，没有可纠正的对象。
             if mode == .automatic, displacement < 0 {
-                let commandedPoints = automaticCommandedPointsSinceAnchor > 0
-                    ? automaticCommandedPointsSinceAnchor
-                    : automaticScrollStep
-                let bounceLimit = max(12, Int((CGFloat(commandedPoints) * scaleFactor).rounded()) / 3)
-                let commanded = max(1, abs(Int((CGFloat(commandedPoints) * scaleFactor).rounded())))
+                let bounceLimit = max(12, commandedFullRows / 3)
                 if abs(displacement) >= bounceLimit {
-                    if let visionRows, visionRows > 0,
+                    if let visionRows = estimate.visionRows, visionRows > 0,
                        abs(visionRows - abs(displacement)) <= max(6, currentContent.height * 6 / 100) {
                         Self.logger.notice(
-                            "Periodic alias corrected vote=\(displacement, privacy: .public) vision=\(visionRows, privacy: .public) commanded=\(commanded, privacy: .public)"
+                            "Periodic alias corrected vote=\(displacement, privacy: .public) vision=\(visionRows, privacy: .public) commanded=\(commandedFullRows, privacy: .public)"
                         )
                         displacement = visionRows
                     } else {
                         Self.logger.notice(
-                            "Upward displacement rejected in automatic mode rows=\(displacement, privacy: .public) vision=\(visionRows ?? 0, privacy: .public) commanded=\(commanded, privacy: .public)"
+                            "Upward displacement rejected in automatic mode rows=\(displacement, privacy: .public) vision=\(estimate.visionRows ?? 0, privacy: .public) commanded=\(commandedFullRows, privacy: .public)"
                         )
                         return .mismatch
                     }
@@ -1379,36 +1352,50 @@ final class ScrollCaptureController {
             // "页面变化太快"。旧门槛只有 8 像素（4 点），回弹一下就被误判。
             let minimumNewRows: Int
             if mode == .automatic {
-                let commandedFullRows = Int((CGFloat(commandedPoints) * scaleFactor).rounded())
                 minimumNewRows = max(12, commandedFullRows / 3)
             } else {
                 minimumNewRows = max(8, currentContent.height / 200)
             }
-            guard abs(displacement) >= minimumNewRows else { return .unchanged }
-            profiler.lap("verify")
-            Self.logger.debug(
-                "Resolved displacement rows=\(displacement, privacy: .public) vision=\(visionRows ?? 0, privacy: .public) gray=\(grayMatch?.offsetRows ?? -1, privacy: .public) preferred=\(preferredOffset ?? -1, privacy: .public) max=\(maximumAutomaticGrayRows ?? -1, privacy: .public)"
-            )
-
-            // 无论仲裁最终采用哪一种位移，实际重叠区都必须对得上。
-            func overlapScoreFor(_ candidate: Int) -> Double? {
-                let rows = max(1, Int((
-                    Double(abs(candidate)) / Double(currentContent.height)
-                        * Double(currentGray.height)
-                ).rounded()))
-                return ScrollOverlapDetector.scoreOffset(
-                    previous: previousGray.pixels,
-                    current: currentGray.pixels,
-                    width: previousGray.width,
-                    height: previousGray.height,
-                    offsetRows: rows,
-                    direction: candidate > 0 ? .down : .up
+            // 例外：页尾最后半步。指令 240 行、页面只剩 14 行时，特征引擎逐像素核验过的
+            // 14 行是真位移，不是回弹——但回弹（到底后再滚，画面弹一下又回来）刚出现的
+            // 那一瞬和它长得一模一样。所以先记下，停了 0.7 秒还在同一位置才拼进去。
+            if mode == .automatic, displacement > 0, abs(displacement) < minimumNewRows,
+               !smallStepBlocked, estimate.verifiedByFeatures,
+               (featureReport?.residual ?? .infinity) <= Self.featureCleanResidual,
+               smallStepHasSettled(rows: displacement) {
+                viaSmallStep = true
+                Self.logger.notice(
+                    "Page-end partial step accepted rows=\(displacement, privacy: .public) minimum=\(minimumNewRows, privacy: .public)"
                 )
+            } else {
+                guard abs(displacement) >= minimumNewRows else { return .unchanged }
             }
-            if overlapScoreFor(displacement).map({ $0 > 18 }) ?? true {
-                // 相邻帧重叠区对不上：上一帧被弄脏时这是主要症状，
-                // 先试长图尾部重锚，再用同样的 18 分门槛复核。
-                guard let recovered = recoverDisplacementFromStitchedTail(
+            profiler.lap("verify")
+
+            // 无论仲裁最终采用哪一种位移，实际重叠区都必须对得上。特征引擎的
+            // 位移已经在原始分辨率上核验过；旧引擎的只量化到缩略图行，要再复核。
+            if !estimate.verifiedByFeatures {
+                guard let previousGray = Self.grayscale(previousContent, width: Self.fineGrayWidth) else {
+                    return .failed
+                }
+                func overlapScoreFor(_ candidate: Int) -> Double? {
+                    let rows = max(1, Int((
+                        Double(abs(candidate)) / Double(currentContent.height)
+                            * Double(currentGray.height)
+                    ).rounded()))
+                    return ScrollOverlapDetector.scoreOffset(
+                        previous: previousGray.pixels,
+                        current: currentGray.pixels,
+                        width: previousGray.width,
+                        height: previousGray.height,
+                        offsetRows: rows,
+                        direction: candidate > 0 ? .down : .up
+                    )
+                }
+                if overlapScoreFor(displacement).map({ $0 > 18 }) ?? true {
+                    // 相邻帧重叠区对不上：上一帧被弄脏时这是主要症状，
+                    // 先试长图尾部重锚，再用同样的 18 分门槛复核。
+                    guard let recovered = recoverDisplacementFromStitchedTail(
                         previousGray: previousGray,
                         currentGray: currentGray,
                         currentContent: currentContent
@@ -1416,13 +1403,21 @@ final class ScrollCaptureController {
                       abs(recovered) >= minimumNewRows,
                       abs(recovered) < currentContent.height,
                       overlapScoreFor(recovered).map({ $0 <= 18 }) ?? false else {
-                    return .mismatch
+                        return .mismatch
+                    }
+                    Self.logger.notice(
+                        "Recovered displacement from stitched tail rows=\(recovered, privacy: .public)"
+                    )
+                    estimate.recoveredFromTail = true
+                    displacement = recovered
                 }
-                Self.logger.notice(
-                    "Recovered displacement from stitched tail rows=\(recovered, privacy: .public)"
+                Self.logger.debug(
+                    "Resolved displacement rows=\(displacement, privacy: .public) vision=\(estimate.visionRows ?? 0, privacy: .public) max=\(estimate.maximumRows ?? -1, privacy: .public)"
                 )
-                recoveredFromTail = true
-                displacement = recovered
+            } else if let featureReport {
+                Self.logger.debug(
+                    "Feature displacement rows=\(displacement, privacy: .public) matches=\(featureReport.matches, privacy: .public) keypoints=\(featureReport.keypoints, privacy: .public) residual=\(featureReport.residual, privacy: .public) cost=\(Int(featureReport.costMilliseconds)) expected=\(expectedRows) maximum=\(estimate.maximumRows ?? -1, privacy: .public)"
+                )
             }
 
             // ③ 区间跟踪 + 重复条带闸门（Rune 自有：双向拼接、回退不重、
@@ -1437,12 +1432,9 @@ final class ScrollCaptureController {
                 acceptedFixedBands = true
                 self.tracker = tracker
                 self.previousImage = nextImage
+                adoptFeatureFrame(featureFrame, image: nextImage, content: currentContent)
                 learnStationaryRegions(previous: previousContent, current: currentContent)
-                rememberAcceptedScroll(
-                    displacement,
-                    grayHeight: currentCoarseGray.height,
-                    fullHeight: currentContent.height
-                )
+                rememberAcceptedScroll(displacement, grayHeight: coarseGrayHeight, fullHeight: currentContent.height)
                 return .rolledBack
 
             case .lostOverlap:
@@ -1499,6 +1491,13 @@ final class ScrollCaptureController {
                     Self.logger.notice(
                         "Duplicate strip rejected rows=\(rows, privacy: .public) prepend=\(isPrepend, privacy: .public) mean=\(mean, privacy: .public) verbatim=\(verbatim, privacy: .public) shorterMatch=\(shorter, privacy: .public) shorterVerbatim=\(shorterVerbatim, privacy: .public)"
                     )
+                    if viaSmallStep {
+                        // 页尾那几行是空白边距，闸门认为和已拼的尾部重复：不拼也不算失配，
+                        // 这个锚点不再重试，照常走到底确认。
+                        smallStepBlocked = true
+                        pendingSmallStep = nil
+                        return .unchanged
+                    }
                     return .duplicateRejected
                 }
                 profiler.lap("guardCheck")
@@ -1520,12 +1519,11 @@ final class ScrollCaptureController {
                     }
                 }
                 self.previousImage = nextImage
+                adoptFeatureFrame(featureFrame, image: nextImage, content: currentContent)
                 learnStationaryRegions(previous: previousContent, current: currentContent)
-                rememberAcceptedScroll(
-                    displacement,
-                    grayHeight: currentCoarseGray.height,
-                    fullHeight: currentContent.height
-                )
+                rememberAcceptedScroll(displacement, grayHeight: coarseGrayHeight, fullHeight: currentContent.height)
+                lastFeatureRows = displacement
+                pageEndStepAppended = viaSmallStep
                 profiler.lap("learn")
                 lastCaptureFailureDescription = nil
                 capturedFrameCount += 1
@@ -1550,6 +1548,336 @@ final class ScrollCaptureController {
             }
             return .failed
         }
+    }
+
+    // MARK: - 快路：发完滚轮直接抓帧
+
+    /// 重叠区分差小于这个值就算「画面已经干净地落到终点」，不必再等停稳。
+    /// （测试页上实测每拍都是 0.000；动画中途的帧要么对不齐、要么位移不够一拍。）
+    private static let featureCleanResidual: Double = 4
+
+    /// 飞书同款取帧方式：发完滚轮就连续抓帧，每一帧都交给特征引擎。
+    ///
+    /// - 画面和上一张被接受的帧逐像素相同 → 页面还没响应，起步窗口内接着等；
+    ///   窗口过了还一样就是真没动（到底了），交给上层走到底确认。
+    /// - 特征引擎给出可信位移、重叠区逐像素对得上、位移在一拍的合理范围内 → 直接拼。
+    /// - 其余（动画中途位移不够一拍、越界、对不齐、特征点不够）→ 退回稳定门。
+    private func optimisticCapture(
+        targetRect: CGRect,
+        previousImage: CGImage,
+        allowWhileFinishing: Bool
+    ) async -> FrameCaptureResult {
+        func stillRunning() -> Bool {
+            allowWhileFinishing
+                ? isFinishing
+                : (isActive && !isFinishing && !Task.isCancelled)
+        }
+        func settled() async -> FrameCaptureResult {
+            let frame = await captureSettledFrame(previous: previousImage)
+            return await captureNextFrame(stabilized: frame, allowWhileFinishing: allowWhileFinishing)
+        }
+        // 这一拍要知道「滚了多远」才能判断画面是否到位；没有账可查就走稳定门。
+        guard mode == .automatic, automaticCommandedPointsSinceAnchor > 0,
+              let previousContent = contentImage(previousImage),
+              let reference = featureReferenceFrame(
+                  previousImage: previousImage, previousContent: previousContent
+              ) else {
+            return await settled()
+        }
+        let commandedFullRows = max(1, Int((CGFloat(automaticCommandedPointsSinceAnchor) * scaleFactor).rounded()))
+        let minimumNewRows = max(12, commandedFullRows / 3)
+        let maximumRows = max(3, Int((Double(commandedFullRows) * 1.8).rounded(.up)))
+        let started = ContinuousClock.now
+        var waitMilliseconds = 20
+        var attempts = 0
+        while !Task.isCancelled {
+            guard let frame = try? await engine.capture(.region(targetRect)).image,
+                  stillRunning() else { break }
+            attempts += 1
+            guard let currentContent = contentImage(frame) else { break }
+            let measurement = await featureMeasure(
+                reference: reference, currentContent: currentContent, expectedRows: commandedFullRows
+            )
+            guard stillRunning() else { return .failed }
+            switch measurement {
+            case .moved(let current, let report):
+                Self.logger.debug(
+                    "Optimistic probe attempts=\(attempts, privacy: .public) ms=\(Self.milliseconds(started.duration(to: .now)), privacy: .public) rows=\(report.rows ?? 0, privacy: .public) residual=\(report.residual, privacy: .public) matches=\(report.matches, privacy: .public)"
+                )
+                if let rows = report.rows, rows > 0, rows >= minimumNewRows,
+                   rows <= maximumRows, report.residual <= Self.featureCleanResidual {
+                    return await captureNextFrame(
+                        stabilized: frame,
+                        allowWhileFinishing: allowWhileFinishing,
+                        featureHint: (reference: reference, frame: current, report: report)
+                    )
+                }
+                return await settled()
+            case .unchanged:
+                if started.duration(to: .now)
+                    < (unchangedRounds == 0 ? Self.automaticScrollStartWindow : Self.automaticScrollRepeatWindow) {
+                    try? await Task.sleep(for: .milliseconds(waitMilliseconds))
+                    waitMilliseconds = min(waitMilliseconds * 3 / 2, 60)
+                    continue
+                }
+                Self.logger.debug(
+                    "Optimistic probe unchanged attempts=\(attempts, privacy: .public) ms=\(Self.milliseconds(started.duration(to: .now)), privacy: .public)"
+                )
+                return await captureNextFrame(stabilized: frame, allowWhileFinishing: allowWhileFinishing)
+            case .inconclusive:
+                return await settled()
+            }
+        }
+        return .failed
+    }
+
+    // MARK: - 特征引擎（飞书同款）
+
+    private enum FeatureMeasurement: Sendable {
+        case unchanged
+        case moved(frame: ScrollFeatureStitcher.Frame, report: ScrollFeatureStitcher.Report)
+        case inconclusive
+    }
+
+    /// 特征引擎的参考帧：上一张被接受的画面及其特征点。`featureAnchor` 记着它是
+    /// 从哪张原始帧、哪种裁切建出来的——对得上就直接复用，省掉一次找特征点。
+    private func featureReferenceFrame(
+        previousImage: CGImage,
+        previousContent: CGImage
+    ) -> ScrollFeatureStitcher.Frame? {
+        if let anchor = featureAnchor, anchor.image === previousImage,
+           anchor.content.width == previousContent.width,
+           anchor.content.height == previousContent.height {
+            return anchor.frame
+        }
+        guard let frame = featureStitcher.makeFrame(from: previousContent) else { return nil }
+        featureAnchor = (previousImage, previousContent, frame)
+        return frame
+    }
+
+    /// 页尾半步是否已经停稳：同一个位移（±2 行）从第一次看到起持续了 0.7 秒。
+    private func smallStepHasSettled(rows: Int) -> Bool {
+        let now = ContinuousClock.now
+        if let pending = pendingSmallStep, abs(pending.rows - rows) <= 2 {
+            return pending.firstSeen.duration(to: now) >= .milliseconds(700)
+        }
+        pendingSmallStep = (rows, now)
+        return false
+    }
+
+    /// 当前帧被接受后升为参考帧（特征点已经算好，不必重来）。
+    private func adoptFeatureFrame(
+        _ frame: ScrollFeatureStitcher.Frame?,
+        image: CGImage,
+        content: CGImage
+    ) {
+        pendingSmallStep = nil
+        smallStepBlocked = false
+        if let frame {
+            featureAnchor = (image, content, frame)
+        } else {
+            featureAnchor = nil
+        }
+    }
+
+    /// 当前帧与参考帧比对。找特征点和配对放到后台线程，不卡界面。
+    private func featureMeasure(
+        reference: ScrollFeatureStitcher.Frame,
+        currentContent: CGImage,
+        expectedRows: Int
+    ) async -> FeatureMeasurement {
+        let stitcher = featureStitcher
+        let logger = Self.logger
+        return await Task.detached(priority: .userInitiated) { () -> FeatureMeasurement in
+            // 便宜的一步先做：只比像素，画面没动（页面还没响应、或只有动图在变）就不找特征点。
+            if let exact = stitcher.exactGray(currentContent),
+               stitcher.looksUnchanged(reference: reference, currentExact: exact) {
+                return .unchanged
+            }
+            guard let frame = stitcher.makeFrame(from: currentContent) else { return .inconclusive }
+            let report = stitcher.match(reference: reference, current: frame, expectedRows: expectedRows)
+            // 候选位移逐个打出来（行数/配对数/复核分），失配时不用猜引擎为什么选了那一个。
+            let candidates = report.candidates
+                .map { "\($0.rows):\($0.matches):\(String(format: "%.1f", $0.residual))/\($0.informativeTiles)" }
+                .joined(separator: " ")
+            logger.debug(
+                "Feature match outcome=\(String(describing: report.outcome), privacy: .public) matches=\(report.matches, privacy: .public) keypoints=\(report.keypoints, privacy: .public) residual=\(String(format: "%.2f", report.residual), privacy: .public) cost=\(Int(report.costMilliseconds)) expected=\(expectedRows) tiles=\(report.informativeTiles) candidates=\(candidates, privacy: .public)"
+            )
+            switch report.outcome {
+            case .moved:
+                return .moved(frame: frame, report: report)
+            case .unchanged:
+                return .unchanged
+            default:
+                return .inconclusive
+            }
+        }.value
+    }
+
+    // MARK: - 旧引擎（后备）：逐行比像素投票 + Vision 配准 + 仲裁
+
+    private func legacyEstimate(
+        previousImage: CGImage,
+        previousContent: CGImage,
+        currentImage: CGImage,
+        currentContent: CGImage,
+        guidedByPendingCommand: Bool
+    ) -> DisplacementEstimate {
+        var estimate = DisplacementEstimate()
+        guard let previousFullGray = Self.grayscale(previousImage),
+              let currentFullGray = Self.grayscale(currentImage) else { return estimate }
+        // 文档在视口下方增长时，正文主体没动；可能只有底缘
+        // 露出新卡片的一小条，也可能只有右侧滚动条改变。
+        // 仅这种失配才允许“到底确认”补滚。
+        lastMismatchHadStationaryBody = Self.bodyIsStationaryIgnoringBorders(
+            previous: previousFullGray,
+            current: currentFullGray
+        )
+
+        // 粗尺度（192 宽）覆盖面大、速度快；细尺度（480 宽）量化误差小。
+        // 两级配合用：粗解找不到重叠时由细尺度整体重找，粗解有解时由细尺度
+        // 窄窗精修。位移一律以**细尺度行**表达，下游换算统一用细尺度行高。
+        guard let previousCoarseGray = Self.grayscale(previousContent, width: Self.coarseGrayWidth),
+              let currentCoarseGray = Self.grayscale(currentContent, width: Self.coarseGrayWidth),
+              let previousGray = Self.grayscale(previousContent, width: Self.fineGrayWidth),
+              let currentGray = Self.grayscale(currentContent, width: Self.fineGrayWidth) else {
+            return estimate
+        }
+
+        // 两套方法独立测量位移。重复卡片能让图像配准锁到另一个周期，
+        // 所以即便它给出了数字，也要用灰度分区投票及重叠区得分核对。
+        let visionRows = visionNewContentRows(previous: previousContent, current: currentContent)
+        estimate.visionRows = visionRows
+        let commandedPoints = automaticCommandedPointsSinceAnchor > 0
+            ? automaticCommandedPointsSinceAnchor : automaticScrollStep
+        let commandedGrayRows = max(2, Int((
+            CGFloat(commandedPoints) * scaleFactor
+                / CGFloat(currentContent.height)
+                * CGFloat(currentCoarseGray.height)
+        ).rounded()))
+        let preferredOffset = mode == .automatic || guidedByPendingCommand
+            ? (automaticCommandedPointsSinceAnchor > 0
+                ? commandedGrayRows : lastSampledScrollRows ?? commandedGrayRows)
+                : nil
+        // 引导范围：自动滚动按指令距离的 1.8 倍封顶；刚接管的那一帧还叠加了
+        // 用户自己滚的那一下，距离不可知，放宽到画面高度的 85%。
+        let maximumAutomaticGrayRows = mode == .automatic
+            ? min(currentGray.height - 1, max(3, Int((Double(commandedGrayRows) * 1.8).rounded(.up))))
+            : (guidedByPendingCommand
+                ? min(currentGray.height - 1, Int(Double(currentGray.height) * 0.85))
+                : nil)
+        if let maximumAutomaticGrayRows {
+            // 上限是**粗尺度行**（两级检测的输入口径），换算回全分辨率
+            // 必须用粗尺度行高；误用细尺度行高会把上限压掉一半。
+            estimate.maximumRows = Int((
+                Double(maximumAutomaticGrayRows) / Double(currentCoarseGray.height)
+                    * Double(currentContent.height)
+            ).rounded(.up))
+        }
+        let grayMatch = ScrollOverlapDetector.detectScrollTwoScale(
+            coarsePrevious: ScrollGrayFrame(
+                pixels: previousCoarseGray.pixels,
+                width: previousCoarseGray.width,
+                height: previousCoarseGray.height
+            ),
+            coarseCurrent: ScrollGrayFrame(
+                pixels: currentCoarseGray.pixels,
+                width: currentCoarseGray.width,
+                height: currentCoarseGray.height
+            ),
+            finePrevious: ScrollGrayFrame(
+                pixels: previousGray.pixels,
+                width: previousGray.width,
+                height: previousGray.height
+            ),
+            fineCurrent: ScrollGrayFrame(
+                pixels: currentGray.pixels,
+                width: currentGray.width,
+                height: currentGray.height
+            ),
+            preferredOffset: preferredOffset,
+            preferredDirection: mode == .automatic ? (lastScrollDirection ?? .down) : nil,
+            maximumOffset: maximumAutomaticGrayRows
+        )
+        let visionScore: Double? = visionRows.flatMap { rows in
+            let grayRows = max(1, Int((
+                Double(abs(rows)) / Double(currentContent.height)
+                    * Double(currentGray.height)
+            ).rounded()))
+            return ScrollOverlapDetector.scoreOffset(
+                previous: previousGray.pixels,
+                current: currentGray.pixels,
+                width: previousGray.width,
+                height: previousGray.height,
+                offsetRows: grayRows,
+                direction: rows >= 0 ? .down : .up
+            )
+        }
+        #if DEBUG
+        // 仲裁诊断：两路证据分歧时，把各自假设的重叠区得分（越小越可信）
+        // 一起打出来，用来校准分歧规则，而不是凭一两次现象拍脑袋。
+        if let visionRows, let grayMatch, grayMatch.offsetRows > 0 {
+            let voteFull = max(1, Int((
+                Double(grayMatch.offsetRows) / Double(currentGray.height)
+                    * Double(currentContent.height)
+            ).rounded())) * (grayMatch.direction == .down ? 1 : -1)
+            let agreement = max(6, currentContent.height * 6 / 100)
+            if (voteFull > 0) != (visionRows > 0)
+                || abs(abs(voteFull) - abs(visionRows)) > agreement {
+                func hypothesisScore(_ candidate: Int) -> Double {
+                    let rows = max(1, Int((
+                        Double(abs(candidate)) / Double(currentContent.height)
+                            * Double(currentGray.height)
+                    ).rounded()))
+                    return ScrollOverlapDetector.scoreOffset(
+                        previous: previousGray.pixels,
+                        current: currentGray.pixels,
+                        width: previousGray.width,
+                        height: previousGray.height,
+                        offsetRows: rows,
+                        direction: candidate > 0 ? .down : .up
+                    ) ?? -1
+                }
+                Self.logger.debug(
+                    "Arbitration disagreement vision=\(visionRows, privacy: .public) visionScore=\(visionScore ?? -1, privacy: .public) vote=\(voteFull, privacy: .public) voteScore=\(grayMatch.score, privacy: .public) voteOverlap=\(hypothesisScore(voteFull), privacy: .public) visionOverlap=\(hypothesisScore(visionRows), privacy: .public)"
+                )
+            }
+        }
+        #endif
+        let resolvedDisplacement = ScrollDisplacementResolver.resolve(
+            visionRows: visionRows,
+            grayMatch: grayMatch,
+            visionHypothesisScore: visionScore,
+            grayHeight: currentGray.height,
+            fullHeight: currentContent.height
+        )
+        if let resolvedDisplacement {
+            estimate.rows = resolvedDisplacement
+            return estimate
+        }
+        guard let recovered = recoverDisplacementFromStitchedTail(
+            previousGray: previousGray,
+            currentGray: currentGray,
+            currentContent: currentContent
+        ) else {
+            Self.logger.notice(
+                "Conflicting scroll evidence vision=\(visionRows ?? 0, privacy: .public) gray=\(grayMatch?.offsetRows ?? -1, privacy: .public) score=\(visionScore ?? -1, privacy: .public)"
+            )
+            return estimate
+        }
+        // 相邻帧证据冲突：先试长图尾部重锚（上一帧可能只是被
+        // 动画/惯性弄脏），救得回来就不进入失配流程。
+        Self.logger.notice(
+            "Recovered displacement from stitched tail rows=\(recovered, privacy: .public)"
+        )
+        if recovered == 0 {
+            // 画面其实没动，只是上一锚帧脏了：换上干净帧再走未变流程。
+            estimate.anchorWasDirty = true
+            return estimate
+        }
+        estimate.rows = recovered
+        estimate.recoveredFromTail = true
+        return estimate
     }
 
     private func rememberAcceptedScroll(_ rows: Int, grayHeight: Int, fullHeight: Int) {
@@ -2177,6 +2505,10 @@ final class ScrollCaptureController {
         automaticCommandedPointsSinceAnchor = 0
         lastUnchangedWasExact = false
         lastMismatchHadStationaryBody = false
+        featureAnchor = nil
+        pendingSmallStep = nil
+        smallStepBlocked = false
+        lastFeatureRows = nil
         #if DEBUG
         auditOutputURL = nil
         #endif

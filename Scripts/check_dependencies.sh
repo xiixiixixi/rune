@@ -40,7 +40,8 @@ cnt=$(grep -rh "^import " Sources/Editor/ 2>/dev/null | grep -vE "Foundation|App
 check "Editor 无跨 target 业务依赖" "$cnt"
 
 # 规则 4：CaptureKit（纯逻辑包）不依赖 UI/业务
-cnt=$(grep -rh "^import " CaptureKit/Sources/CaptureKit/ 2>/dev/null | grep -vE "Foundation|CoreGraphics" | wc -l | tr -d ' ')
+# CaptureKitCV 是同仓库里的 C++ 拼接内核接口（纯计算，不是 UI / 业务），放行。
+cnt=$(grep -rh "^import " CaptureKit/Sources/CaptureKit/ 2>/dev/null | grep -vE "Foundation|CoreGraphics|CaptureKitCV" | wc -l | tr -d ' ')
 check "CaptureKit 纯逻辑包无 UI/业务依赖" "$cnt"
 
 echo ""
