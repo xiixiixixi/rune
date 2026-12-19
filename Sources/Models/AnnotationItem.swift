@@ -18,8 +18,9 @@ enum AnnotationResizeHandle: CaseIterable {
         [.start, .end]
     }
 
+    /// 箭头的可拖点只有两端（飞书的箭头是直的，没有弯折点）。
     static var arrowCases: [AnnotationResizeHandle] {
-        [.control, .start, .end]
+        [.start, .end]
     }
 
     static func handles(for tool: AnnotationTool) -> [AnnotationResizeHandle] {
@@ -304,86 +305,119 @@ enum AnnotationWatermarkMetrics {
 }
 
 
+/// 箭头外形（飞书同款）。尺寸是 2026-12-19 在飞书上画 27 根长短、方向各不相同的箭头，
+/// 拿飞书出的图逐像素量出来的（按这些尺寸重画，和飞书的墨迹重合 98.5%–99.6%）。
+/// 一根箭头是一个实心轮廓：由细变粗的杆 + 带圆角的三角头。坐标单位与传入的点相同。
+/// - 笔宽 w（细 / 中 / 粗 = 4 / 10 / 16）
+/// - 杆：起点处是平头，粗 T0 = 0.405·w + 3.5；沿杆线性长到 2.95·T0，到箭头后沿为止
+/// - 头：宽 H = 2·w + 24；尖端在鼠标终点再往前 3 像素，后沿在尖端往前 H 处；
+///   两条斜边的斜率是 1:2，延长线交于尖端往后 3.62 处；后沿两角圆角半径 3；
+///   尖端是一段半径 2.9 的圆弧，圆心在轴线上
+/// - 拖动长度不到 100 的短箭头：整体按 长度÷100 缩小（暂定，短箭头还没量完）
+enum AnnotationArrowMetrics {
+    static let fullSizeLength: CGFloat = 100
+
+    /// 杆在起点处的粗细
+    static func shaftTailWidth(lineWidth: CGFloat) -> CGFloat {
+        0.405 * lineWidth + 3.5
+    }
+
+    /// 杆到箭头后沿时长到起点的几倍
+    static let shaftTaper: CGFloat = 2.95
+
+    /// 箭头头的宽度
+    static func headWidth(lineWidth: CGFloat) -> CGFloat {
+        2 * lineWidth + 24
+    }
+
+    /// 尖端越过鼠标终点的距离
+    static let tipOvershoot: CGFloat = 3
+    /// 斜边在尖端所在横线上的半宽（决定斜边离轴线多远）
+    static let edgeHalfWidthAtTip: CGFloat = 1.81
+    static let backCornerRadius: CGFloat = 3
+    static let tipRadius: CGFloat = 2.9
+}
+
 struct AnnotationArrowGeometry {
-    let tip: CGPoint
-    let shaftControl: CGPoint
-    let firstWing: CGPoint
-    let secondWing: CGPoint
+    /// 实心轮廓（杆 + 头是同一条路径里的两个子路径），在传入的坐标系里。
+    let outline: CGPath
 
-    init?(start: CGPoint, control: CGPoint, end: CGPoint, lineWidth: CGFloat) {
-        let curveLength = Self.approximateCurveLength(start: start, control: control, end: end)
-        guard curveLength > 0.5 else { return nil }
+    /// - Parameters:
+    ///   - lineWidth: 笔宽，单位和 start / end 相同（屏幕上是点，烘焙到图上是像素）
+    init?(start: CGPoint, end: CGPoint, lineWidth: CGFloat) {
+        let deltaX = end.x - start.x
+        let deltaY = end.y - start.y
+        let length = hypot(deltaX, deltaY)
+        guard length > 0.5, lineWidth.isFinite, lineWidth > 0 else { return nil }
 
-        let tangent = Self.tangent(start: start, control: control, end: end)
-        let tangentLength = hypot(tangent.x, tangent.y)
-        guard tangentLength > 0.5 else { return nil }
-
-        let direction = CGPoint(x: tangent.x / tangentLength, y: tangent.y / tangentLength)
-        let backwardDirection = CGPoint(x: -direction.x, y: -direction.y)
-        let headLength = min(max(13, lineWidth * 4.4), curveLength * 0.34)
-        let headAngle = CGFloat.pi * 0.2
-        let firstDirection = Self.rotate(backwardDirection, by: headAngle)
-        let secondDirection = Self.rotate(backwardDirection, by: -headAngle)
-
-        tip = end
-        shaftControl = control
-        firstWing = CGPoint(
-            x: end.x + firstDirection.x * headLength,
-            y: end.y + firstDirection.y * headLength
-        )
-        secondWing = CGPoint(
-            x: end.x + secondDirection.x * headLength,
-            y: end.y + secondDirection.y * headLength
-        )
-    }
-
-    private static func approximateCurveLength(start: CGPoint, control: CGPoint, end: CGPoint) -> CGFloat {
-        var length: CGFloat = 0
-        var previous = start
-
-        for step in 1...24 {
-            let point = quadraticPoint(start: start, control: control, end: end, t: CGFloat(step) / 24)
-            length += hypot(point.x - previous.x, point.y - previous.y)
-            previous = point
+        // 轴向 = 沿箭头方向（终点处为 0，往尖端为正）；横向 = 面朝箭头方向时右手边为正
+        let axis = CGPoint(x: deltaX / length, y: deltaY / length)
+        let lateral = CGPoint(x: -axis.y, y: axis.x)
+        let axisAngle = atan2(axis.y, axis.x)
+        func point(_ axial: CGFloat, _ side: CGFloat) -> CGPoint {
+            CGPoint(x: end.x + axis.x * axial + lateral.x * side, y: end.y + axis.y * axial + lateral.y * side)
         }
 
-        return length
-    }
+        let scale = min(1, length / AnnotationArrowMetrics.fullSizeLength)
+        let isShort = scale < 1
+        let tailWidth = AnnotationArrowMetrics.shaftTailWidth(lineWidth: lineWidth) * (isShort ? scale * scale : 1)
+        let headWidth = AnnotationArrowMetrics.headWidth(lineWidth: lineWidth) * scale
+        let corner = AnnotationArrowMetrics.backCornerRadius * scale
+        let tipRadius = AnnotationArrowMetrics.tipRadius * scale
+        let tip = AnnotationArrowMetrics.tipOvershoot * scale
+        let backEdge = tip - headWidth
+        let apex = tip + 2 * AnnotationArrowMetrics.edgeHalfWidthAtTip * scale
+        let shoulder = apex - headWidth
+        let tipCenter = CGPoint(x: tip - tipRadius, y: 0)
 
-    private static func quadraticPoint(start: CGPoint, control: CGPoint, end: CGPoint, t: CGFloat) -> CGPoint {
-        let first = lerp(start, control, t)
-        let second = lerp(control, end, t)
-        return lerp(first, second, t)
-    }
+        let path = CGMutablePath()
 
-    private static func tangent(start: CGPoint, control: CGPoint, end: CGPoint) -> CGPoint {
-        let tangent = CGPoint(
-            x: 2 * (end.x - control.x),
-            y: 2 * (end.y - control.y)
+        // 杆：起点平头，到箭头后沿为止
+        let baseWidth = tailWidth * AnnotationArrowMetrics.shaftTaper / (isShort ? scale : 1)
+        path.move(to: point(-length, -tailWidth / 2))
+        path.addLine(to: point(backEdge, -baseWidth / 2))
+        path.addLine(to: point(backEdge, baseWidth / 2))
+        path.addLine(to: point(-length, tailWidth / 2))
+        path.closeSubpath()
+
+        // 头：后沿 → 后沿右角圆角 → 右肩 → 右斜边 → 尖端圆弧 → 左斜边 → 左肩 → 后沿左角圆角
+        path.move(to: point(backEdge, -headWidth / 2 + corner))
+        path.addLine(to: point(backEdge, headWidth / 2 - corner))
+        path.addArc(
+            center: point(backEdge + corner, headWidth / 2 - corner),
+            radius: corner,
+            startAngle: axisAngle + .pi,
+            endAngle: axisAngle + .pi / 2,
+            clockwise: true
         )
+        path.addLine(to: point(shoulder, headWidth / 2))
 
-        if hypot(tangent.x, tangent.y) > 0.5 {
-            return tangent
-        }
-
-        return CGPoint(
-            x: end.x - start.x,
-            y: end.y - start.y
+        // 尖端圆弧与右斜边的切点 = 圆心在右斜边上的垂足；右斜边过 (tip, edgeHalfWidth)、方向 (2, -1)
+        let edgeStart = CGPoint(x: tip, y: AnnotationArrowMetrics.edgeHalfWidthAtTip * scale)
+        let edgeDirection = CGPoint(x: 2 / sqrt(5), y: -1 / sqrt(5))
+        let toCenter = CGPoint(x: tipCenter.x - edgeStart.x, y: tipCenter.y - edgeStart.y)
+        let alongEdge = toCenter.x * edgeDirection.x + toCenter.y * edgeDirection.y
+        let tangent = CGPoint(x: edgeStart.x + edgeDirection.x * alongEdge, y: edgeStart.y + edgeDirection.y * alongEdge)
+        let tangentAngle = atan2(tangent.y - tipCenter.y, tangent.x - tipCenter.x)
+        path.addArc(
+            center: point(tipCenter.x, tipCenter.y),
+            radius: tipRadius,
+            startAngle: axisAngle + tangentAngle,
+            endAngle: axisAngle - tangentAngle,
+            clockwise: true
         )
-    }
-
-    private static func rotate(_ point: CGPoint, by angle: CGFloat) -> CGPoint {
-        CGPoint(
-            x: point.x * cos(angle) - point.y * sin(angle),
-            y: point.x * sin(angle) + point.y * cos(angle)
+        path.addLine(to: point(shoulder, -headWidth / 2))
+        path.addLine(to: point(backEdge + corner, -headWidth / 2))
+        path.addArc(
+            center: point(backEdge + corner, -headWidth / 2 + corner),
+            radius: corner,
+            startAngle: axisAngle - .pi / 2,
+            endAngle: axisAngle - .pi,
+            clockwise: true
         )
-    }
+        path.closeSubpath()
 
-    private static func lerp(_ lhs: CGPoint, _ rhs: CGPoint, _ t: CGFloat) -> CGPoint {
-        CGPoint(
-            x: lhs.x + (rhs.x - lhs.x) * t,
-            y: lhs.y + (rhs.y - lhs.y) * t
-        )
+        outline = path
     }
 }
 
@@ -403,6 +437,9 @@ struct AnnotationItem: Identifiable, Equatable {
     var isItalic: Bool
     var isUnderline: Bool
     var textAlignment: NSTextAlignment
+    /// 笔宽换算：屏幕上 1 点等于几个图片像素。确认台上画的标注按图片的显示比例填
+    /// （1 倍屏上就是 1，笔宽 4 = 图上 4 像素）；nil = 编辑器里的标注，沿用旧算法（图的长边 ÷ 900）。
+    var strokePixelsPerPoint: CGFloat?
 
     init(
         id: UUID = UUID(),
@@ -418,7 +455,8 @@ struct AnnotationItem: Identifiable, Equatable {
         isBold: Bool = true,
         isItalic: Bool = false,
         isUnderline: Bool = false,
-        textAlignment: NSTextAlignment = .left
+        textAlignment: NSTextAlignment = .left,
+        strokePixelsPerPoint: CGFloat? = nil
     ) {
         self.id = id
         self.tool = tool
@@ -434,6 +472,7 @@ struct AnnotationItem: Identifiable, Equatable {
         self.isItalic = isItalic
         self.isUnderline = isUnderline
         self.textAlignment = textAlignment
+        self.strokePixelsPerPoint = strokePixelsPerPoint
     }
 
     func resolvedFont(size: CGFloat) -> NSFont {
@@ -857,11 +896,19 @@ struct AnnotationSwatch: Identifiable, Equatable, Hashable {
         (0.299 * red + 0.587 * green + 0.114 * blue) > 0.68
     }
 
-    static let black = AnnotationSwatch("black", title: "黑色", red: 0.02, green: 0.02, blue: 0.024)
-    static let red = AnnotationSwatch("red", title: "红色", red: 0.97, green: 0.22, blue: 0.2)
+    // 前七个是飞书的色板，数值照飞书出的图量的（sRGB 0–255）；后面是 Rune 编辑器里的补充色。
+    static let red = AnnotationSwatch("red", title: "红色", red: 245 / 255, green: 74 / 255, blue: 69 / 255)
+    static let yellow = AnnotationSwatch("yellow", title: "黄色", red: 255 / 255, green: 198 / 255, blue: 10 / 255)
+    static let green = AnnotationSwatch("green", title: "绿色", red: 53 / 255, green: 189 / 255, blue: 75 / 255)
+    static let blue = AnnotationSwatch("blue", title: "蓝色", red: 51 / 255, green: 109 / 255, blue: 244 / 255)
+    static let black = AnnotationSwatch("black", title: "黑色", red: 0, green: 0, blue: 0)
+    static let grey = AnnotationSwatch("grey", title: "灰色", red: 143 / 255, green: 149 / 255, blue: 158 / 255)
+    static let white = AnnotationSwatch("white", title: "白色", red: 255 / 255, green: 255 / 255, blue: 255 / 255)
     static let orange = AnnotationSwatch("orange", title: "橙色", red: 1.0, green: 0.53, blue: 0.08)
-    static let yellow = AnnotationSwatch("yellow", title: "黄色", red: 1, green: 0.82, blue: 0.18)
-    /// 芥末黄：沉稳的高级黄（标注默认色）
+    static let purple = AnnotationSwatch("purple", title: "紫色", red: 0.55, green: 0.30, blue: 0.95)
+    static let pink = AnnotationSwatch("pink", title: "粉色", red: 1.0, green: 0.18, blue: 0.43)
+    static let turquoise = AnnotationSwatch("turquoise", title: "青绿色", red: 0.20, green: 0.77, blue: 0.72)
+    /// 芥末黄：沉稳的高级黄
     static let mustard = AnnotationSwatch("mustard", title: "芥末黄", red: 0.85, green: 0.64, blue: 0.25)
     /// 琥珀：黄向暖橙过渡
     static let amber = AnnotationSwatch("amber", title: "琥珀", red: 0.90, green: 0.56, blue: 0.17)
@@ -871,16 +918,10 @@ struct AnnotationSwatch: Identifiable, Equatable, Hashable {
     static let teal = AnnotationSwatch("teal", title: "青碧", red: 0.122, green: 0.639, blue: 0.588)
     /// 靛蓝：克制的深蓝（区别于系统默认蓝）
     static let indigo = AnnotationSwatch("indigo", title: "靛蓝", red: 0.298, green: 0.373, blue: 0.835)
-    static let green = AnnotationSwatch("green", title: "绿色", red: 0.18, green: 0.72, blue: 0.36)
-    static let turquoise = AnnotationSwatch("turquoise", title: "青绿色", red: 0.20, green: 0.77, blue: 0.72)
-    static let blue = AnnotationSwatch("blue", title: "蓝色", red: 0.18, green: 0.48, blue: 1)
-    static let purple = AnnotationSwatch("purple", title: "紫色", red: 0.55, green: 0.30, blue: 0.95)
-    static let pink = AnnotationSwatch("pink", title: "粉色", red: 1.0, green: 0.18, blue: 0.43)
-    static let white = AnnotationSwatch("white", title: "白色", red: 0.96, green: 0.96, blue: 0.96)
 
     static let allCases: [AnnotationSwatch] = [
-        .mustard, .coral, .teal, .indigo, .black, .white,
-        .red, .orange, .yellow, .green, .turquoise, .blue, .purple, .pink, .amber
+        .red, .yellow, .green, .blue, .black, .grey, .white,
+        .orange, .purple, .pink, .turquoise, .mustard, .amber, .coral, .teal, .indigo
     ]
 
     static func custom(from color: Color) -> AnnotationSwatch {

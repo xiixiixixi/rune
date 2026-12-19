@@ -62,13 +62,12 @@ struct AnnotationItemView: View {
                     .blendMode(.multiply)
             } else if item.tool == .watermark {
                 TiledWatermarkView(item: item, imageFrame: imageFrame)
+            } else if item.tool == .arrow {
+                // 飞书同款：杆和头是一个实心轮廓
+                itemPath
+                    .fill(item.swatch.color)
             } else {
                 itemPath
-                    .stroke(item.swatch.color, style: StrokeStyle(lineWidth: item.strokeWidth, lineCap: .round, lineJoin: .round))
-            }
-
-            if let arrowHeadPath {
-                arrowHeadPath
                     .stroke(item.swatch.color, style: StrokeStyle(lineWidth: item.strokeWidth, lineCap: .round, lineJoin: .round))
             }
 
@@ -126,15 +125,12 @@ struct AnnotationItemView: View {
             return freehandPath(points: item.points.map(viewPoint))
 
         case .arrow:
-            var path = Path()
             guard let start = endpointViewPoints.first,
-                  let geometry = arrowGeometry else {
-                return path
+                  let end = endpointViewPoints.last,
+                  let geometry = AnnotationArrowGeometry(start: start, end: end, lineWidth: item.strokeWidth) else {
+                return Path()
             }
-
-            path.move(to: start)
-            path.addQuadCurve(to: geometry.tip, control: geometry.shaftControl)
-            return path
+            return Path(geometry.outline)
         }
     }
 
@@ -155,11 +151,6 @@ struct AnnotationItemView: View {
             ForEach(endpointViewPoints.indices, id: \.self) { index in
                 SelectionHandle()
                     .position(endpointViewPoints[index])
-            }
-
-            if let controlViewPoint {
-                CurveControlHandle()
-                    .position(controlViewPoint)
             }
         } else if item.tool == .text {
             TextSelectionFrame()
@@ -199,29 +190,6 @@ struct AnnotationItemView: View {
         }
     }
 
-    private var arrowHeadPath: Path? {
-        guard let geometry = arrowGeometry else {
-            return nil
-        }
-
-        var path = Path()
-        path.move(to: geometry.firstWing)
-        path.addLine(to: geometry.tip)
-        path.addLine(to: geometry.secondWing)
-        return path
-    }
-
-    private var arrowGeometry: AnnotationArrowGeometry? {
-        guard item.tool == .arrow,
-              let start = endpointViewPoints.first,
-              let control = controlViewPoint,
-              let end = endpointViewPoints.last else {
-            return nil
-        }
-
-        return AnnotationArrowGeometry(start: start, control: control, end: end, lineWidth: item.strokeWidth)
-    }
-
     private var endpointViewPoints: [CGPoint] {
         guard item.points.count >= 2,
               let first = item.points.first,
@@ -230,11 +198,6 @@ struct AnnotationItemView: View {
         }
 
         return [viewPoint(first), viewPoint(last)]
-    }
-
-    private var controlViewPoint: CGPoint? {
-        guard let curveHandle = item.arrowCurveHandle else { return nil }
-        return viewPoint(curveHandle)
     }
 
     private var viewBounds: CGRect {
@@ -257,30 +220,16 @@ struct AnnotationItemView: View {
         )
     }
 
+    /// 飞书同款：拖动收到的点原样连成折线，不做平滑
     private func freehandPath(points: [CGPoint]) -> Path {
         var path = Path()
         guard let first = points.first else { return path }
 
         path.move(to: first)
-        guard points.count > 1 else { return path }
-
-        if points.count == 2 {
-            path.addLine(to: points[1])
-            return path
+        for point in points.dropFirst() {
+            path.addLine(to: point)
         }
-
-        for index in 1..<points.count {
-            let previous = points[index - 1]
-            let current = points[index]
-            path.addQuadCurve(to: midpoint(previous, current), control: previous)
-        }
-
-        path.addLine(to: points[points.count - 1])
         return path
-    }
-
-    private func midpoint(_ lhs: CGPoint, _ rhs: CGPoint) -> CGPoint {
-        CGPoint(x: (lhs.x + rhs.x) / 2, y: (lhs.y + rhs.y) / 2)
     }
 }
 
@@ -687,16 +636,6 @@ private struct SelectionHandle: View {
             .fill(AnnotationSelectionStyle.color)
             .frame(width: 12, height: 12)
             .overlay(Circle().stroke(.white, lineWidth: 2))
-            .shadow(color: .black.opacity(0.18), radius: 2, x: 0, y: 1)
-    }
-}
-
-private struct CurveControlHandle: View {
-    var body: some View {
-        Circle()
-            .fill(.white)
-            .frame(width: 10, height: 10)
-            .overlay(Circle().stroke(AnnotationSelectionStyle.color, lineWidth: 2))
             .shadow(color: .black.opacity(0.18), radius: 2, x: 0, y: 1)
     }
 }

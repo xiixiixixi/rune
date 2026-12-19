@@ -31,7 +31,7 @@ final class ConfirmCanvasView: NSView {
     private var redoStack: [[AnnotationItem]] = []
 
     var selectedTool: AnnotationTool = .select
-    var selectedSwatch: AnnotationSwatch = .mustard   // 与工具栏默认一致（曾不同步导致默认仍是红）
+    var selectedSwatch: AnnotationSwatch = .red   // 与工具栏默认一致（飞书默认红色）
     var strokeWidth: CGFloat = 4
 
     /// 当前选中的标注（选择工具点中后可拖动/Delete；工具栏切工具时置 nil）
@@ -451,7 +451,8 @@ final class ConfirmCanvasView: NSView {
                 fullCanvasRect: flippedRect,
                 sourceImage: image,
                 flipped: true,
-                minimumTextFontSize: 0.5
+                minimumTextFontSize: 0.5,
+                previewStrokeScale: 1
             )
             ctx.restoreGState()
         }
@@ -651,6 +652,12 @@ final class ConfirmCanvasView: NSView {
             width: pointSize.width,
             height: pointSize.height
         )
+    }
+
+    /// 图上 1 个屏幕点等于几个图片像素：确认台上「笔宽 4」就是屏幕上的 4 个点宽，
+    /// 落到图上要按图片的显示比例换算（1 倍屏原尺寸显示 = 1；2 倍屏截图 = 2）。
+    var strokePixelsPerPoint: CGFloat {
+        imageDrawRect.width > 0 ? CGFloat(image.width) / imageDrawRect.width : screen.backingScaleFactor
     }
 
     /// 选区再调整句柄：选择工具下在四角/四边画白色圆点，提示可拖动。
@@ -1084,7 +1091,8 @@ final class ConfirmCanvasView: NSView {
                 isBold: copy.isBold,
                 isItalic: copy.isItalic,
                 isUnderline: copy.isUnderline,
-                textAlignment: copy.textAlignment
+                textAlignment: copy.textAlignment,
+                strokePixelsPerPoint: copy.strokePixelsPerPoint
             )
             annotations.append(copy)
             pastedIDs.append(copy.id)
@@ -1799,13 +1807,13 @@ final class ConfirmCanvasView: NSView {
         let item: AnnotationItem
         switch selectedTool {
         case .rectangle, .filledRectangle, .ellipse, .highlight:
-            item = AnnotationItem(tool: selectedTool, rect: rect, points: [], swatch: selectedSwatch, strokeWidth: strokeWidth)
+            item = AnnotationItem(tool: selectedTool, rect: rect, points: [], swatch: selectedSwatch, strokeWidth: strokeWidth, strokePixelsPerPoint: strokePixelsPerPoint)
         case .line:
-            item = AnnotationItem(tool: .line, rect: rect, points: [n, n], swatch: selectedSwatch, strokeWidth: strokeWidth)
+            item = AnnotationItem(tool: .line, rect: rect, points: [n, n], swatch: selectedSwatch, strokeWidth: strokeWidth, strokePixelsPerPoint: strokePixelsPerPoint)
         case .arrow:
-            item = AnnotationItem(tool: .arrow, rect: rect, points: [n, n], swatch: selectedSwatch, strokeWidth: strokeWidth)
+            item = AnnotationItem(tool: .arrow, rect: rect, points: [n, n], swatch: selectedSwatch, strokeWidth: strokeWidth, strokePixelsPerPoint: strokePixelsPerPoint)
         case .freehand:
-            item = AnnotationItem(tool: .freehand, rect: rect, points: [n], swatch: selectedSwatch, strokeWidth: strokeWidth)
+            item = AnnotationItem(tool: .freehand, rect: rect, points: [n], swatch: selectedSwatch, strokeWidth: strokeWidth, strokePixelsPerPoint: strokePixelsPerPoint)
         case .blur:
             item = AnnotationItem(tool: .blur, rect: rect, points: [], swatch: selectedSwatch, strokeWidth: strokeWidth, redactionDensity: 0.6)
         case .pixelate:

@@ -7,7 +7,9 @@ enum AnnotationDrawing {
 
     private static let ciContext = CIContext(options: [.cacheIntermediates: false])
 
-    static func draw(_ items: [AnnotationItem], in ctx: CGContext, imageRect: CGRect, fullCanvasRect: CGRect, sourceImage: CGImage?, flipped: Bool = false, minimumTextFontSize: CGFloat = AnnotationTextMetrics.minimumFontSize) {
+    /// - Parameter previewStrokeScale: 不为 nil 表示这是画到屏幕上的预览（上下文单位是点），
+    ///   笔宽 = strokeWidth × 它，不按条目自带的「点 → 图片像素」换算；烘焙到图上时传 nil。
+    static func draw(_ items: [AnnotationItem], in ctx: CGContext, imageRect: CGRect, fullCanvasRect: CGRect, sourceImage: CGImage?, flipped: Bool = false, minimumTextFontSize: CGFloat = AnnotationTextMetrics.minimumFontSize, previewStrokeScale: CGFloat? = nil) {
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
 
@@ -19,7 +21,7 @@ enum AnnotationDrawing {
                 ctx.setStrokeColor(item.swatch.nsColor.cgColor)
                 ctx.setFillColor(item.swatch.nsColor.cgColor)
 
-                let lineWidth = renderedLineWidth(for: item, imageSize: imageRect.size)
+                let lineWidth = renderedLineWidth(for: item, imageSize: imageRect.size, previewStrokeScale: previewStrokeScale)
                 ctx.setLineWidth(lineWidth)
 
                 switch item.tool {
@@ -119,20 +121,16 @@ enum AnnotationDrawing {
                     drawFreehand(points: item.points, imageRect: imageRect, context: ctx, flipped: flipped)
 
                 case .arrow:
+                    // 飞书同款：直箭头，杆和头是一个实心轮廓（见 AnnotationArrowMetrics）
                     guard let first = item.points.first,
-                          let control = item.controlPoint,
                           let last = item.points.last,
                           let geometry = AnnotationArrowGeometry(
                             start: renderedPoint(first, in: imageRect, flipped: flipped),
-                            control: renderedPoint(control, in: imageRect, flipped: flipped),
                             end: renderedPoint(last, in: imageRect, flipped: flipped),
                             lineWidth: lineWidth
                           ) else { return }
-                    ctx.beginPath()
-                    ctx.move(to: renderedPoint(first, in: imageRect, flipped: flipped))
-                    ctx.addQuadCurve(to: geometry.tip, control: geometry.shaftControl)
-                    ctx.strokePath()
-                    drawArrowHead(geometry, context: ctx)
+                    ctx.addPath(geometry.outline)
+                    ctx.fillPath()
                 }
             }
         }
@@ -171,14 +169,6 @@ enum AnnotationDrawing {
             x: imageRect.minX + point.x * imageRect.width,
             y: imageRect.minY + (1 - point.y) * imageRect.height
         )
-    }
-
-    private static func drawArrowHead(_ geometry: AnnotationArrowGeometry, context: CGContext) {
-        context.beginPath()
-        context.move(to: geometry.firstWing)
-        context.addLine(to: geometry.tip)
-        context.addLine(to: geometry.secondWing)
-        context.strokePath()
     }
 
     private static func drawNumberedCircle(_ item: AnnotationItem, in rect: CGRect, context: CGContext, flipped: Bool = false) {
@@ -223,32 +213,13 @@ enum AnnotationDrawing {
         NSGraphicsContext.restoreGraphicsState()
     }
 
+    /// 飞书同款：拖动收到的点原样连成折线（圆头、圆角），不做平滑。
     private static func drawFreehand(points: [CGPoint], imageRect: CGRect, context: CGContext, flipped: Bool = false) {
+        guard points.count >= 2 else { return }
         let renderedPoints = points.map { renderedPoint($0, in: imageRect, flipped: flipped) }
-        guard let first = renderedPoints.first else { return }
-
         context.beginPath()
-        context.move(to: first)
-        guard renderedPoints.count > 1 else { return }
-
-        if renderedPoints.count == 2 {
-            context.addLine(to: renderedPoints[1])
-            context.strokePath()
-            return
-        }
-
-        for index in 1..<renderedPoints.count {
-            let previous = renderedPoints[index - 1]
-            let current = renderedPoints[index]
-            context.addQuadCurve(to: midpoint(previous, current), control: previous)
-        }
-
-        context.addLine(to: renderedPoints[renderedPoints.count - 1])
+        context.addLines(between: renderedPoints)
         context.strokePath()
-    }
-
-    private static func midpoint(_ lhs: CGPoint, _ rhs: CGPoint) -> CGPoint {
-        CGPoint(x: (lhs.x + rhs.x) / 2, y: (lhs.y + rhs.y) / 2)
     }
 
     private static func drawText(_ item: AnnotationItem, in rect: CGRect, imageHeight: CGFloat, context: CGContext, flipped: Bool = false, minimumFontSize: CGFloat = AnnotationTextMetrics.minimumFontSize) {
@@ -505,8 +476,18 @@ enum AnnotationDrawing {
         ciContext.clearCaches()
     }
 
-    private static func renderedLineWidth(for item: AnnotationItem, imageSize: CGSize) -> CGFloat {
-        max(1.5, item.strokeWidth * max(imageSize.width, imageSize.height) / 900)
+    private static func renderedLineWidth(for item: AnnotationItem, imageSize: CGSize, previewStrokeScale: CGFloat? = nil) -> CGFloat {
+        // 画到屏幕上的预览：上下文单位是点，笔宽就是点数
+        if let previewStrokeScale, previewStrokeScale.isFinite, previewStrokeScale > 0 {
+            return max(1, item.strokeWidth * previewStrokeScale)
+        }
+        // 确认台上画的标注：笔宽就是屏幕上的点数，落到图上按「1 点 = 几个图片像素」换算
+        // （飞书同款：细 / 中 / 粗 = 4 / 10 / 16，1 倍屏上就是图上的像素数）
+        if let pixelsPerPoint = item.strokePixelsPerPoint, pixelsPerPoint.isFinite, pixelsPerPoint > 0 {
+            return max(1, item.strokeWidth * pixelsPerPoint)
+        }
+        // 编辑器里的标注沿用旧算法：按图的长边缩放
+        return max(1.5, item.strokeWidth * max(imageSize.width, imageSize.height) / 900)
     }
 
     private static func imageCropRect(for contextRect: CGRect, imageHeight: CGFloat, flipped: Bool = false) -> CGRect {

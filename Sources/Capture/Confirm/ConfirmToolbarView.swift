@@ -26,7 +26,9 @@ struct ConfirmToolbarView: View {
 
     private static var storedSwatch: AnnotationSwatch {
         let id = UserDefaults.standard.string(forKey: Self.swatchKey)
-        return AnnotationSwatch.allCases.first { $0.id == id } ?? .mustard
+        guard let stored = AnnotationSwatch.allCases.first(where: { $0.id == id }) else { return .red }
+        // 上次用的颜色不在工具栏色板里（比如旧版存过芥末黄）就回到红色
+        return swatches.contains(stored) ? stored : .red
     }
 
     private static var storedWidthIndex: Int {
@@ -41,8 +43,10 @@ struct ConfirmToolbarView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var canvas: ConfirmCanvasView? { controller.canvas }
-    private let swatches: [AnnotationSwatch] = [.mustard, .coral, .teal, .indigo, .black, .white]
-    private let widths: [CGFloat] = [2, 4, 8]
+    /// 飞书同款 7 色，顺序也照飞书
+    private static let swatches: [AnnotationSwatch] = [.red, .yellow, .green, .blue, .black, .grey, .white]
+    /// 飞书同款笔宽：细 / 中 / 粗 = 4 / 10 / 16 像素
+    private static let widths: [CGFloat] = [4, 10, 16]
 
     private var showsColorOptions: Bool {
         [.rectangle, .filledRectangle, .ellipse, .line, .arrow, .freehand, .text, .numberedCircle, .highlight, .watermark].contains(activeTool)
@@ -199,7 +203,7 @@ struct ConfirmToolbarView: View {
             contentAnalysisState = canvas?.contentAnalysisState ?? .analyzing
             // 恢复上次会话的标注默认值（颜色/粗细），画布与工具栏同步
             canvas?.selectedSwatch = swatch
-            canvas?.strokeWidth = widths[widthRaw]
+            canvas?.strokeWidth = Self.widths[widthRaw]
         }
         .onChange(of: swatch) { _, newSwatch in
             UserDefaults.standard.set(newSwatch.id, forKey: Self.swatchKey)
@@ -633,7 +637,7 @@ struct ConfirmToolbarView: View {
         HStack(spacing: 8) {
             if showsColorOptions {
                 HStack(spacing: 4) {
-                    ForEach(swatches, id: \.self) { color in
+                    ForEach(Self.swatches, id: \.self) { color in
                         FreezeSwatch(
                             swatch: color,
                             isSelected: swatch == color
@@ -654,11 +658,11 @@ struct ConfirmToolbarView: View {
 
             if showsWidthOptions {
                 HStack(spacing: 2) {
-                    ForEach(widths.indices, id: \.self) { index in
+                    ForEach(Self.widths.indices, id: \.self) { index in
                         Button {
                             widthRaw = index
-                            canvas?.strokeWidth = widths[index]
-                            canvas?.updateSelectedAnnotation(strokeWidth: widths[index])
+                            canvas?.strokeWidth = Self.widths[index]
+                            canvas?.updateSelectedAnnotation(strokeWidth: Self.widths[index])
                         } label: {
                             Capsule()
                                 .fill(widthRaw == index ? RuneTheme.chromeText : RuneTheme.chromeText.opacity(0.50))
