@@ -144,8 +144,14 @@ final class ScreenRecordingManager: NSObject {
 
         let contentRect = filter.contentRect
         let pointPixelScale = CGFloat(filter.pointPixelScale)
-        let captureWidth = Int(contentRect.width * pointPixelScale)
-        let captureHeight = Int(contentRect.height * pointPixelScale)
+        // 成片最大 1920×1080（飞书的做法）：高分屏取到的画面在这里就等比缩下来，
+        // 采集尺寸、写入尺寸、点击换算用的 pixelSize 三处必须一致，所以都在这里定。
+        let fitted = RecordingOutputRules.fitted(
+            width: Int(contentRect.width * pointPixelScale),
+            height: Int(contentRect.height * pointPixelScale)
+        )
+        let captureWidth = fitted.width
+        let captureHeight = fitted.height
 
         do {
             return try await beginCapture(
@@ -232,8 +238,13 @@ final class ScreenRecordingManager: NSObject {
         )
 
         let scale = CGFloat(pointPixelScale)
-        let captureWidth = Int(clamped.width * scale)
-        let captureHeight = Int(clamped.height * scale)
+        // 同上：成片最大 1920×1080，宽高取偶数
+        let fitted = RecordingOutputRules.fitted(
+            width: Int(clamped.width * scale),
+            height: Int(clamped.height * scale)
+        )
+        let captureWidth = fitted.width
+        let captureHeight = fitted.height
 
         do {
             return try await beginCapture(

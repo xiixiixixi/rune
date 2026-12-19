@@ -58,14 +58,21 @@ final class RecordingSession: @unchecked Sendable {
     ) throws {
         writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
 
+        // 成片参数照飞书录屏的做法（数字是从飞书程序里读出来的，它写死的就是这些）：
+        // H.264（飞书默认不开 HEVC）、平均码率 = 帧率×宽×高÷5、每 3 秒一个关键帧。
+        // 飞书还写了「峰值不超过平均的 1.2 倍」，这一条苹果的写入器做不到：
+        // 给 H.264 设码率上限，写入器直接报错（2026-12-18 实测），所以只设平均码率，
+        // 实际峰值由编码基准（EncodingBenchmarkAudit）量出来，写在报告的「每秒数据量」一行。
+        let bitRate = RecordingOutputRules.bitRate(width: width, height: height, fps: fps)
         let videoSettings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.hevc,
+            AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: width * height * fps * 4,
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+                AVVideoAverageBitRateKey: bitRate,
                 AVVideoExpectedSourceFrameRateKey: fps,
-                AVVideoMaxKeyFrameIntervalKey: fps * 2,
+                AVVideoMaxKeyFrameIntervalKey: RecordingOutputRules.keyFrameInterval(fps: fps),
             ] as [String: Any],
         ]
 
@@ -269,4 +276,36 @@ final class RecordingSession: @unchecked Sendable {
     }
 
     var writerStatus: String { String(describing: writer.status) }
+
+    /// 写入器是否正常收尾
+    var didFinishSuccessfully: Bool { writer.status == .completed }
+}
+
+/// 录屏成片的尺寸和码率规则，照飞书录屏的做法。
+enum RecordingOutputRules {
+    /// 成片最大 1920×1080，超了等比缩小（飞书录屏的默认目标尺寸）
+    static let maxWidth = 1920
+    static let maxHeight = 1080
+
+    /// 平均码率（比特/秒）= 帧率 × 宽 × 高 ÷ 5。1080p 30 帧就是 12.4 兆比特/秒。
+    static func bitRate(width: Int, height: Int, fps: Int) -> Int {
+        max(1, fps) * width * height / 5
+    }
+
+    /// 关键帧间隔（帧数）：每 3 秒一个。
+    static func keyFrameInterval(fps: Int) -> Int {
+        max(1, fps) * 3
+    }
+
+    /// 宽高都取偶数（H.264 编码器的要求）；超过 1920×1080 的画面再等比缩到上限以内。
+    static func fitted(width: Int, height: Int) -> (width: Int, height: Int) {
+        let evenWidth = max(2, width - width % 2)
+        let evenHeight = max(2, height - height % 2)
+        guard evenWidth > maxWidth || evenHeight > maxHeight else { return (evenWidth, evenHeight) }
+        let scale = min(Double(maxWidth) / Double(evenWidth), Double(maxHeight) / Double(evenHeight))
+        // 加一个极小的量再向下取整：防止 1728 被小数运算算成 1727.999… 而少两格
+        let fittedWidth = max(2, Int((Double(evenWidth) * scale / 2 + 0.000_001).rounded(.down)) * 2)
+        let fittedHeight = max(2, Int((Double(evenHeight) * scale / 2 + 0.000_001).rounded(.down)) * 2)
+        return (fittedWidth, fittedHeight)
+    }
 }

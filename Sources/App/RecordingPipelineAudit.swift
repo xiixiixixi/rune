@@ -22,6 +22,14 @@ enum RecordingPipelineAudit {
     static func run() async {
         let arguments = ProcessInfo.processInfo.arguments
 
+        #if DEBUG
+        // 编码基准：合成画面走真实写入器，量成片的参数与画质（不读屏幕）。
+        if arguments.contains(where: { $0.hasPrefix("--audit-encode") }) {
+            await EncodingBenchmarkAudit.run()
+            return
+        }
+        #endif
+
         // 只把设置面板摆出来（不开始录制），用来验收面板本身。
         if arguments.contains("--audit-recording-panel") {
             let outputPath = argumentValue("audit-recording-out") ?? "/tmp/rune-recording-panel-audit.txt"
@@ -162,6 +170,15 @@ enum RecordingPipelineAudit {
             let trackDuration = (try? await track.load(.timeRange))?.duration.seconds ?? 0
             lines.append("  音频轨 \(index + 1): 时长 \(String(format: "%.2f", trackDuration)) 秒")
         }
+        // 成片的编码参数：直接读文件里记的账（样本表），和飞书的做法逐项对照
+        if let tables = MP4Tables.read(url: url), let video = tables.tracks.first(where: { $0.handler == "vide" }) {
+            let fitted = RecordingOutputRules.fitted(width: video.width, height: video.height)
+            lines.append("编码: \(video.format)，\(video.width)x\(video.height)，\(video.sampleCount) 帧（规则: H.264、最大 1920x1080）")
+            lines.append("平均码率: \(String(format: "%.2f", video.bitsPerSecond / 1_000_000)) 兆比特/秒")
+            lines.append(MediaReport.keyframeLine(video))
+            lines.append(MediaReport.dataRateLine(video, configuredBitRate: RecordingOutputRules.bitRate(width: fitted.width, height: fitted.height, fps: requested.fps)))
+        }
+
         lines.append("实际生效: 扬声器=\(active.captureSystemAudio) 麦克风=\(active.captureMicrophone) "
             + "摄像头=\(active.captureCamera) 点击高亮=\(active.highlightMouseClicks)")
 

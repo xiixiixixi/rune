@@ -16,6 +16,7 @@
 		11C956FCEE595A69612A7D03 /* CameraFrameProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52ABE2195312DEE82E84BEEB /* CameraFrameProvider.swift */; };
 		175F30B0492B42476C5071DC /* DebugAuditSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA752C566C19DA061089251B /* DebugAuditSnapshot.swift */; };
 		1F8822364622CD70D4A0041D /* CaptureKit in Frameworks */ = {isa = PBXBuildFile; productRef = CD90D65110562720FE842E15 /* CaptureKit */; };
+		2028854747168A1439349DC1 /* GIFEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8265F6E53FBF683B2E47E796 /* GIFEncoder.swift */; };
 		283569B75A2AAF58A6868DBC /* VideoTrimTimelineView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACC0C5F12D03A9FA9F51CC25 /* VideoTrimTimelineView.swift */; };
 		2B673EE1718B311ACA59F7BF /* BackgroundStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43B55A13EC0A7524A8832ABE /* BackgroundStyle.swift */; };
 		2C9766AEF9CCF301B76F3D44 /* ScreenCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5E10F176601B548C1CA9602 /* ScreenCapture.swift */; };
@@ -47,6 +48,7 @@
 		86655064AB31C019C0BFED31 /* RuneApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB6E888B78303F9698EAA311 /* RuneApp.swift */; };
 		86937D292D2734275B885B2E /* ScrollCaptureController.swift in Sources */ = {isa = PBXBuildFile; fileRef = EAD47448BF0CD0FAF15CD99D /* ScrollCaptureController.swift */; };
 		86EA6CC0649D57299D2DD02D /* ConfirmCanvasView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 603247F470EF6B1B122CE4D3 /* ConfirmCanvasView.swift */; };
+		874694401A56C7A773C9EBB0 /* EncodingBenchmarkAudit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 914B69AD9F2EEC8D172789AE /* EncodingBenchmarkAudit.swift */; };
 		8BE394A101986B0AECDB0296 /* UIElementDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84D6A957FB2A39B1F46C177D /* UIElementDetector.swift */; };
 		8C985784C9C1757B22AA577D /* ScreenRecordingManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F54C480F0EB73AC28421639 /* ScreenRecordingManager.swift */; };
 		93854568B44C88EF4D268785 /* HistoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11AD97628E13D5B6D915DF94 /* HistoryStore.swift */; };
@@ -137,11 +139,13 @@
 		73E4A12E00F122DC16E91B80 /* EditorWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorWindowController.swift; sourceTree = "<group>"; };
 		76FD8929A8FB189C7AC7F256 /* ToastWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToastWindow.swift; sourceTree = "<group>"; };
 		7EE1408151CE4CC49F736DC3 /* MenuBarPopoverController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarPopoverController.swift; sourceTree = "<group>"; };
+		8265F6E53FBF683B2E47E796 /* GIFEncoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GIFEncoder.swift; sourceTree = "<group>"; };
 		841E8B1EC4238DF253B1472C /* PreferencesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreferencesView.swift; sourceTree = "<group>"; };
 		84821720E4CC1744C822EF3F /* CaptureConfirmController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureConfirmController.swift; sourceTree = "<group>"; };
 		84D6A957FB2A39B1F46C177D /* UIElementDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UIElementDetector.swift; sourceTree = "<group>"; };
 		89DB399FC13DEE483627310C /* CaptureKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = CaptureKit; path = CaptureKit; sourceTree = SOURCE_ROOT; };
 		8FFFF8BFDF0142E6DC048209 /* RegionSelectionOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RegionSelectionOverlay.swift; sourceTree = "<group>"; };
+		914B69AD9F2EEC8D172789AE /* EncodingBenchmarkAudit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EncodingBenchmarkAudit.swift; sourceTree = "<group>"; };
 		9757F754A3A6DE0381CE5D6F /* OCRResultPanelController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OCRResultPanelController.swift; sourceTree = "<group>"; };
 		9BE869366D04F8A5497A5885 /* EditorModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorModel.swift; sourceTree = "<group>"; };
 		9CF3071B2FB4F3EA419DB480 /* BurstReviewWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BurstReviewWindowController.swift; sourceTree = "<group>"; };
@@ -295,6 +299,7 @@
 			isa = PBXGroup;
 			children = (
 				BA752C566C19DA061089251B /* DebugAuditSnapshot.swift */,
+				914B69AD9F2EEC8D172789AE /* EncodingBenchmarkAudit.swift */,
 				4331218EB4748AE8DC927986 /* ExceptionLogger.swift */,
 				5FAD90116B93A17A9CE05A93 /* RecordingPipelineAudit.swift */,
 				AB6E888B78303F9698EAA311 /* RuneApp.swift */,
@@ -386,6 +391,7 @@
 			children = (
 				3E67473C6B0D90112F04AF64 /* AudioSampleConverter.swift */,
 				52ABE2195312DEE82E84BEEB /* CameraFrameProvider.swift */,
+				8265F6E53FBF683B2E47E796 /* GIFEncoder.swift */,
 				F09729860ABA9ACA70D1A4AA /* GIFExporter.swift */,
 				A351ACDCADF818041211C2B3 /* MouseClickTracker.swift */,
 				25231B319171D44150C18B7A /* RecordingFrameCompositor.swift */,
@@ -518,7 +524,9 @@
 				D1A6A9A58CEB18336C9EB75F /* EditorModel.swift in Sources */,
 				53FF78A74B7F1F5B614BDA2E /* EditorWindowController.swift in Sources */,
 				0F5FDF9A93743C3DA0D33DE4 /* EditorWindowView.swift in Sources */,
+				874694401A56C7A773C9EBB0 /* EncodingBenchmarkAudit.swift in Sources */,
 				A34B0869155CD9610794880B /* ExceptionLogger.swift in Sources */,
+				2028854747168A1439349DC1 /* GIFEncoder.swift in Sources */,
 				52482A2FB40C4138A36D3781 /* GIFExporter.swift in Sources */,
 				93854568B44C88EF4D268785 /* HistoryStore.swift in Sources */,
 				48DCF9677753B03E702AFD65 /* ImageDragSource.swift in Sources */,

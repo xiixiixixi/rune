@@ -169,7 +169,7 @@ final class VideoEditorModel {
             defer { try? FileManager.default.removeItem(at: intermediate) }
             let box = GIFExportBox(asset: AVURLAsset(url: intermediate))
             return await Task.detached(priority: .userInitiated) {
-                GIFExporter.export(asset: box.asset, to: outputURL)
+                await GIFExporter.export(asset: box.asset, to: outputURL)
             }.value
         }
 

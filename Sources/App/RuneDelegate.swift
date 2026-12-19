@@ -343,9 +343,11 @@ final class RuneDelegate: NSObject, NSApplicationDelegate {
         }
 
         // 录屏管线真机验收：真录一段，回头检查文件里的轨道结构。
+        // 编码基准走同一扇门：合成画面走真实写入器，不读屏幕。
         let recordingAuditFlags = ProcessInfo.processInfo.arguments
         if recordingAuditFlags.contains("--audit-recording")
-            || recordingAuditFlags.contains("--audit-recording-panel") {
+            || recordingAuditFlags.contains("--audit-recording-panel")
+            || recordingAuditFlags.contains(where: { $0.hasPrefix("--audit-encode") }) {
             Task { @MainActor in
                 await RecordingPipelineAudit.run()
             }
