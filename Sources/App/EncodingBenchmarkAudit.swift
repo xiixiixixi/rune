@@ -21,7 +21,7 @@ import Foundation
 /// - `--audit-encode-size=宽x高`       合成画面尺寸（默认 1920x1080）
 /// - `--audit-encode-seconds=秒`       时长（默认 8）
 /// - `--audit-encode-fps=帧率`         帧率（默认 30）
-/// - `--audit-encode-gif-size=像素`    GIF 最长边（默认用 `GIFExporter.Defaults`）
+/// - `--audit-encode-gif-pixels=像素数` GIF 成片面积上限（默认用 `GIFExporter.Defaults`）
 /// - `--audit-encode-gif-fps=帧率`     GIF 抽帧帧率（默认用 `GIFExporter.Defaults`）
 /// - `--audit-encode-gif-only=1`      现成的 GIF 只量不导出（给别的引擎出的文件打分用）
 enum EncodingBenchmarkAudit {
@@ -39,8 +39,8 @@ enum EncodingBenchmarkAudit {
         parsed.src = value("audit-encode-src") ?? parsed.mp4
         parsed.seconds = Double(value("audit-encode-seconds") ?? "8") ?? 8
         parsed.fps = Int(value("audit-encode-fps") ?? "30") ?? 30
-        if let raw = value("audit-encode-gif-size"), let value = Int(raw) {
-            parsed.gifMaxDimension = value
+        if let raw = value("audit-encode-gif-pixels"), let value = Int(raw) {
+            parsed.gifMaximumPixels = value
         }
         if let raw = value("audit-encode-gif-fps"), let value = Int(raw) {
             parsed.gifFrameRate = value
@@ -82,7 +82,7 @@ enum EncodingBenchmarkAudit {
         var height = 1080
         var seconds = 8.0
         var fps = 30
-        var gifMaxDimension = GIFExporter.Defaults.maxDimension
+        var gifMaximumPixels = GIFExporter.Defaults.maximumPixels
         var gifFrameRate = GIFExporter.Defaults.frameRate
         var gifOnly = false
     }
@@ -150,26 +150,31 @@ enum EncodingBenchmarkAudit {
         lines.append("码率规则: \(fps) × \(width) × \(height) ÷ 5 = \(bitRate) 比特/秒（\(String(format: "%.2f", Double(bitRate) / 1_000_000)) 兆比特/秒）")
         lines.append("峰值规则: 飞书写的是不超过平均的 1.2 倍；苹果的写入器对 H.264 不支持设这个上限（设了直接报错），实际峰值见上面的「每秒数据量」")
         lines.append("关键帧规则: 每 \(RecordingOutputRules.keyFrameInterval(fps: fps)) 帧一个（\(fps) 帧/秒时正好 3 秒）")
-        // (原始宽高, 应该缩成的宽高)
-        let cases: [((Int, Int), (Int, Int))] = [
-            ((1920, 1080), (1920, 1080)),
-            ((2560, 1440), (1920, 1080)),
-            ((2560, 1600), (1728, 1080)),
-            ((3840, 2160), (1920, 1080)),
-            ((1920, 1081), (1920, 1080)),
-            ((2000, 1000), (1920, 960)),
-            ((1080, 1920), (606, 1080)),
-            ((801, 601), (800, 600)),
+        // ((选区宽、高（点）, 屏幕倍率), 应得出的成片像素尺寸)
+        let cases: [((Double, Double, Double), (Int, Int))] = [
+            ((1920, 1080, 2), (3840, 2160)),
+            // 飞书实测样片：2 倍屏满屏选区（内缩 2 点）→ 成片 3832x2152，没有缩
+            ((1916, 1076, 2), (3832, 2152)),
+            ((1140, 600, 2), (2280, 1200)),
+            // 超过 1920x1080 点：先缩到 1920x1080 点以内，再乘倍率
+            ((2560, 1440, 2), (3840, 2160)),
+            ((2560, 1440, 1), (1920, 1080)),
+            ((1920, 1080, 1), (1920, 1080)),
+            ((2000, 1000, 2), (3840, 1920)),
+            ((1080, 1920, 2), (1214, 2160)),
+            ((563.5, 400.25, 2), (1126, 800)),
+            ((801, 601, 1), (800, 600)),
         ]
         var failed = 0
         var parts: [String] = []
         for (source, expected) in cases {
-            let fitted = RecordingOutputRules.fitted(width: source.0, height: source.1)
+            let fitted = RecordingOutputRules.outputSize(widthPoints: source.0, heightPoints: source.1, scale: source.2)
             let ok = fitted.width == expected.0 && fitted.height == expected.1
             if !ok { failed += 1 }
-            parts.append("\(source.0)x\(source.1)→\(fitted.width)x\(fitted.height)" + (ok ? "" : "（应为 \(expected.0)x\(expected.1)）"))
+            let shown = "\(source.0)x\(source.1)点(\(source.2)倍屏)→\(fitted.width)x\(fitted.height)像素"
+            parts.append(shown + (ok ? "" : "（应为 \(expected.0)x\(expected.1)）"))
         }
-        lines.append("尺寸规则: " + parts.joined(separator: "，"))
+        lines.append("尺寸规则（选区按点封顶 1920x1080，像素数 = 点数 × 屏幕倍率）: " + parts.joined(separator: "，"))
         lines.append(failed == 0 ? "规则自检: 全部通过" : "FAIL: 有 \(failed) 条尺寸规则的结果和标准答案不一样")
         return lines
     }
@@ -194,7 +199,7 @@ enum EncodingBenchmarkAudit {
         guard let result = await GIFExporter.export(
             asset: AVURLAsset(url: source),
             to: output,
-            maxDimension: config.gifMaxDimension,
+            maximumPixels: config.gifMaximumPixels,
             frameRate: config.gifFrameRate
         ) else {
             return ["FAIL: GIF 导出失败"]
@@ -811,9 +816,13 @@ enum MediaReport {
         let delayText = structure.delayHistogram.map { "\(String(format: "%.2f", Double($0.key) / 100)) 秒×\($0.value)" }.joined(separator: "，")
         lines.append("每帧停留: \(delayText)")
         lines.append("循环: \(structure.loop.map { $0 == 0 ? "无限循环" : "循环 \($0) 次" } ?? "不循环")")
+        let tableText = structure.localTableFrames > 0
+            ? "每帧自带色表 \(structure.localTableFrames) 帧（\(structure.smallestLocalColors)–\(structure.largestLocalColors) 色）"
+            : "没有逐帧色表"
         lines.append(
-            "色表: 全局色表 \(structure.globalColors) 色；"
+            "色表: 全局色表 \(structure.globalColors) 色；\(tableText)；"
             + "整帧画面 \(structure.fullFrames) 帧、只存变化区域的 \(partial) 帧"
+            + (structure.keepAliveFrames > 0 ? "（其中有 \(structure.keepAliveFrames) 帧是 1×1 的保活帧）" : "")
             + (partial > 0 ? "（这些帧平均占画面 \(String(format: "%.0f", partialShare * 100))%）" : "")
         )
 
@@ -896,7 +905,7 @@ enum MediaReport {
             width: structure.width, height: structure.height
         ) else { return nil }
         var scores: [Double] = []
-        reader.read { pixels, bytesPerRow in
+        _ = reader.read { pixels, bytesPerRow in
             let index = scores.count
             guard index < frameCount,
                   let frame = CGImageSourceCreateImageAtIndex(imageSource, index, nil),
@@ -946,6 +955,12 @@ enum MediaReport {
         var fullFrames = 0
         /// 不满一整幅的那些帧，矩形面积合计（像素）
         var partialPixels = 0
+        /// 自带局部色表的帧数，和这些色表的格数（最少、最多）
+        var localTableFrames = 0
+        var smallestLocalColors = 0
+        var largestLocalColors = 0
+        /// 1×1 的保活帧：画面没变时只写一个看不见的小帧，占住这一帧该停的时间
+        var keepAliveFrames = 0
         var delays: [Int] = []
         var delayHistogram: [(key: Int, value: Int)] = []
         var totalSeconds = 0.0
@@ -1029,11 +1044,20 @@ enum MediaReport {
                 let height = word()
                 let packed = byte()
                 if packed & 0x80 != 0 {
-                    cursor += (2 << Int(packed & 0x07)) * 3
+                    let colors = 2 << Int(packed & 0x07)
+                    structure.localTableFrames += 1
+                    structure.smallestLocalColors = structure.smallestLocalColors == 0
+                        ? colors
+                        : min(structure.smallestLocalColors, colors)
+                    structure.largestLocalColors = max(structure.largestLocalColors, colors)
+                    cursor += colors * 3
                 }
                 cursor += 1
                 guard skipSubBlocks() else { return nil }
                 structure.frameCount += 1
+                if width <= 1, height <= 1 {
+                    structure.keepAliveFrames += 1
+                }
                 if width == structure.width, height == structure.height {
                     structure.fullFrames += 1
                 } else {
@@ -1051,6 +1075,11 @@ enum MediaReport {
         return structure
     }
 
+    /// 把一张图原样画进内存（BGRA，行 0 是最上面一行），需要缩小时按 `quality` 插值。
+    ///
+    /// 色彩空间沿用图片自己的：不换算，像素值原样进出。视频帧解码出来带的是 709 色彩空间，
+    /// 以前一律画进 sRGB 的画布，系统会顺手做一次 709→sRGB 的换算，画面整体亮 10 左右
+    /// （2026-12-19 实测：同一帧，原值 117.0，换算后 127.3）。拿它当「标准答案」，量出来的画质是错的。
     private static func bgraBytes(of image: CGImage, width: Int, height: Int, quality: CGInterpolationQuality) -> [UInt8]? {
         guard let context = CGContext(
             data: nil,
@@ -1058,7 +1087,7 @@ enum MediaReport {
             height: height,
             bitsPerComponent: 8,
             bytesPerRow: width * 4,
-            space: SyntheticClip.colorSpace,
+            space: image.colorSpace ?? SyntheticClip.colorSpace,
             bitmapInfo: SyntheticClip.bitmapInfo
         ) else { return nil }
         context.interpolationQuality = quality

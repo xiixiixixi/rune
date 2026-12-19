@@ -56,6 +56,8 @@ final class ScreenRecordingManager: NSObject {
 
     /// 本次录制实际生效的选项（摄像头没设备时会与用户选的不一致）。
     private(set) var activeOptions = RecordingOptions()
+    /// 上一次录制留下的统计（验收报告用）。
+    private(set) var lastDiagnostics: [String] = []
 
     private var stream: SCStream?
     private var session: RecordingSession?
@@ -63,6 +65,8 @@ final class ScreenRecordingManager: NSObject {
     private var timer: Timer?
     private var cameraProvider: CameraFrameProvider?
     private var clickTracker: MouseClickTracker?
+    /// 鼠标指针的位置和形状（开了点击高亮时非 nil）
+    private var pointerTracker: MousePointerTracker?
     private var clickMapping: CaptureFrameMapping?
     nonisolated private let streamSessionSink = RecordingSessionSink()
 
@@ -82,10 +86,9 @@ final class ScreenRecordingManager: NSObject {
         return false
     }
 
-    /// 鼠标点击高亮同理（SCK 的 showMouseClicks）。
+    /// 鼠标高亮 / 点击效果：自己监听、自己画（见 MouseClickTracker、MousePointerTracker），不依赖系统的版本。
     nonisolated static var supportsClickHighlight: Bool {
-        if #available(macOS 15.0, *) { return true }
-        return false
+        true
     }
 
     /// 系统里有没有可用的麦克风输入设备。
@@ -144,11 +147,12 @@ final class ScreenRecordingManager: NSObject {
 
         let contentRect = filter.contentRect
         let pointPixelScale = CGFloat(filter.pointPixelScale)
-        // 成片最大 1920×1080（飞书的做法）：高分屏取到的画面在这里就等比缩下来，
+        // 成片尺寸照飞书：选区超过 1920×1080 点才缩，像素数 = 点数 × 屏幕倍率（2 倍屏满屏就是 3840×2160）。
         // 采集尺寸、写入尺寸、点击换算用的 pixelSize 三处必须一致，所以都在这里定。
-        let fitted = RecordingOutputRules.fitted(
-            width: Int(contentRect.width * pointPixelScale),
-            height: Int(contentRect.height * pointPixelScale)
+        let fitted = RecordingOutputRules.outputSize(
+            widthPoints: contentRect.width,
+            heightPoints: contentRect.height,
+            scale: pointPixelScale
         )
         let captureWidth = fitted.width
         let captureHeight = fitted.height
@@ -224,7 +228,7 @@ final class ScreenRecordingManager: NSObject {
             exceptingWindows: []
         )
 
-        let pointPixelScale = filter.pointPixelScale
+        let pointPixelScale = CGFloat(filter.pointPixelScale)
         let clamped = selection.pointsRect.intersection(display.frame)
         guard !clamped.isNull, clamped.width > 0, clamped.height > 0 else {
             state = .idle
@@ -237,11 +241,11 @@ final class ScreenRecordingManager: NSObject {
             height: clamped.height
         )
 
-        let scale = CGFloat(pointPixelScale)
-        // 同上：成片最大 1920×1080，宽高取偶数
-        let fitted = RecordingOutputRules.fitted(
-            width: Int(clamped.width * scale),
-            height: Int(clamped.height * scale)
+        // 同上：选区超过 1920×1080 点才缩，像素数 = 点数 × 屏幕倍率，宽高取偶数
+        let fitted = RecordingOutputRules.outputSize(
+            widthPoints: clamped.width,
+            heightPoints: clamped.height,
+            scale: pointPixelScale
         )
         let captureWidth = fitted.width
         let captureHeight = fitted.height
@@ -351,7 +355,6 @@ final class ScreenRecordingManager: NSObject {
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.queueDepth = 5
-        config.showsCursor = effectiveOptions.showCursor
 
         // 扬声器（系统声音）
         if effectiveOptions.captureSystemAudio {
@@ -369,17 +372,25 @@ final class ScreenRecordingManager: NSObject {
             config.captureMicrophone = effectiveOptions.captureMicrophone
         }
 
-        // 鼠标点击高亮：起一个全局监听记录点击位置，画圈由合成器完成。
+        // 鼠标高亮和点击效果（飞书同款）都画在指针**下面**。系统采集会把指针和画面烙成一张图，
+        // 没法往指针下面插东西，所以开了它就不要系统的指针：这里记下指针每一刻在哪、长什么样，
+        // 合成器画完效果再把指针补上（画法在 RecordingFrameCompositor）。
         var clickTracker: MouseClickTracker?
+        var pointerTracker: MousePointerTracker?
         if effectiveOptions.highlightMouseClicks, let mapping {
-            let tracker = MouseClickTracker()
-            tracker.start()
-            clickTracker = tracker
+            let clicks = MouseClickTracker()
+            clicks.start()
+            clickTracker = clicks
+            let pointer = MousePointerTracker()
+            pointer.start()
+            pointerTracker = pointer
             self.clickMapping = mapping
         } else {
             self.clickMapping = nil
         }
         self.clickTracker = clickTracker
+        self.pointerTracker = pointerTracker
+        config.showsCursor = effectiveOptions.showCursor && pointerTracker == nil
 
         let dir = AppPreferences.saveDirectory
         let stamp = Int(Date().timeIntervalSince1970 * 1000)
@@ -396,6 +407,7 @@ final class ScreenRecordingManager: NSObject {
             includeMicrophone: effectiveOptions.captureMicrophone,
             cameraProvider: camera,
             clickTracker: clickTracker,
+            pointerTracker: pointerTracker,
             clickMapping: clickMapping,
             cameraEffects: RecordingFrameCompositor.CameraEffects(options: effectiveOptions)
         )
@@ -501,6 +513,15 @@ final class ScreenRecordingManager: NSObject {
         var outcome: Result<Void, Error>? { lock.withLock { result } }
     }
 
+    /// 录制结束（不管怎么结束的）都把鼠标效果的监听拆掉：不拆的话每次录制都会多留一个全局监听。
+    private func stopPointerEffects() {
+        clickTracker?.stop()
+        clickTracker = nil
+        pointerTracker?.stop()
+        pointerTracker = nil
+        clickMapping = nil
+    }
+
     private func resetAfterFailedStart() {
         session?.cancelWriting()
         session = nil
@@ -508,9 +529,7 @@ final class ScreenRecordingManager: NSObject {
         stream = nil
         cameraProvider?.stop()
         cameraProvider = nil
-        clickTracker?.stop()
-        clickTracker = nil
-        clickMapping = nil
+        stopPointerEffects()
         if let outputURL {
             try? FileManager.default.removeItem(at: outputURL)
         }
@@ -540,10 +559,12 @@ final class ScreenRecordingManager: NSObject {
 
         session?.finishInputs()
         await session?.finishWriting()
+        lastDiagnostics = session?.diagnostics ?? []
         session = nil
         streamSessionSink.set(nil)
         cameraProvider?.stop()
         cameraProvider = nil
+        stopPointerEffects()
 
         state = .idle
         elapsedSeconds = 0
@@ -596,6 +617,7 @@ final class ScreenRecordingManager: NSObject {
         streamSessionSink.set(nil)
         cameraProvider?.stop()
         cameraProvider = nil
+        stopPointerEffects()
 
         if let url = outputURL {
             try? FileManager.default.removeItem(at: url)

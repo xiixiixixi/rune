@@ -21,18 +21,19 @@ enum VideoExportFormat: String, CaseIterable, Identifiable, Sendable {
 
 /// 视频 → GIF 编码器（不引第三方库，照飞书引擎的做法自己做）。
 ///
-/// 先把整段视频的颜色统计一遍、建一张全片共用的色表，再逐帧量化 + 误差扩散抖动，
-/// 最后用自己的 LZW 压缩写成 GIF。对应飞书引擎里 FFmpeg 的
-/// palettegen（stats_mode=diff）→ paletteuse（sierra2_4a 抖动）→ GIF 封装 这条流水线。
+/// 飞书的 GIF 是 FFmpeg 分三步做出来的（2026-12-19 从飞书成片的文件结构里逐项核对出来的）：
+/// 缩图（lanczos，面积不超过 1920×1080）→ 画面换成一张写死的 256 色表的下标，三个通道各做有序抖动
+/// （swscale 转 BGR8）→ GIF 封装（每帧带这张色表，没变的像素记成透明）。
+/// 这里用一遍扫帧完成同样的三步，最后用自己的 LZW 压缩写成 GIF（见 `GIFEncoder`）。
 ///
-/// 录屏 GIF 要的是"轻"：帧率 12 帧（飞书固定值）、最长边 800px。更高会得到一个
-/// 几十兆的文件，发到聊天里基本发不动。
+/// 录屏 GIF 要的是"轻"：帧率 12 帧（飞书固定值）。
 enum GIFExporter {
 
     /// GIF 编码的默认参数
     enum Defaults {
-        /// 最长边像素上限。飞书的 GIF 尺寸上限从程序里读不出来，先沿用原值，等飞书样片核对。
-        static let maxDimension: Int = 800
+        /// 成片面积上限：1920×1080 个像素。
+        /// 飞书实测：2272×1192 的录屏导出成 1988×1044（等比缩到正好这个面积），1112×1352 不超就不缩。
+        static let maximumPixels = 1920 * 1080
         /// 飞书录 GIF 固定 12 帧/秒
         static let frameRate: Int = 12
     }
@@ -44,14 +45,14 @@ enum GIFExporter {
     ///   - outputURL: 目标 .gif 路径
     ///   - startTime: 起点（秒）
     ///   - endTime: 终点（秒）；nil = 到片尾
-    ///   - maxDimension: 最长边像素上限
+    ///   - maximumPixels: 成片面积上限（像素数）
     ///   - frameRate: 抽帧帧率
     static func export(
         asset: AVAsset,
         to outputURL: URL,
         startTime: Double = 0,
         endTime: Double? = nil,
-        maxDimension: Int = Defaults.maxDimension,
+        maximumPixels: Int = Defaults.maximumPixels,
         frameRate: Int = Defaults.frameRate
     ) async -> URL? {
         guard let track = try? await asset.loadTracks(withMediaType: .video).first else { return nil }
@@ -68,11 +69,7 @@ enum GIFExporter {
         let sourceHeight = Int(abs(oriented.height).rounded())
         guard sourceWidth > 0, sourceHeight > 0 else { return nil }
 
-        // 等比缩到最长边上限
-        let longest = max(sourceWidth, sourceHeight)
-        let scale = min(1.0, Double(max(maxDimension, 16)) / Double(longest))
-        let targetWidth = max(1, Int((Double(sourceWidth) * scale).rounded()))
-        let targetHeight = max(1, Int((Double(sourceHeight) * scale).rounded()))
+        let target = fittedSize(width: sourceWidth, height: sourceHeight, maximumPixels: maximumPixels)
 
         guard let reader = GIFFrameReader(
             asset: asset,
@@ -81,22 +78,30 @@ enum GIFExporter {
             begin: begin,
             end: finish,
             frameRate: frameRate,
-            width: targetWidth,
-            height: targetHeight
+            width: target.width,
+            height: target.height
         ) else { return nil }
-        let encoder = GIFEncoder(width: targetWidth, height: targetHeight, frameRate: frameRate)
+        let encoder = GIFEncoder(width: target.width, height: target.height, frameRate: frameRate)
 
-        // 第一遍：只统计颜色
-        guard reader.read({ pixels, bytesPerRow in
-            encoder.accumulate(pixels: pixels, bytesPerRow: bytesPerRow)
-        }) != nil else { return nil }
-        encoder.preparePalette()
-
-        // 第二遍：量化 + 写出
+        // 每一帧进来就量化、写出，只扫一遍
         guard reader.read({ pixels, bytesPerRow in
             encoder.append(pixels: pixels, bytesPerRow: bytesPerRow)
         }) != nil else { return nil }
         return encoder.finish(to: outputURL) ? outputURL : nil
+    }
+
+    /// 飞书的缩图规则：面积不超上限就原样；超了等比缩小到正好那个面积。
+    /// 宽高取偶数，奇数进一（飞书实测：1112×1992 的高窄录屏导出成 1076×1928，1927 进成 1928；
+    /// 2272×1192 的横幅导出成 1988×1044，1043 进成 1044）。
+    static func fittedSize(width: Int, height: Int, maximumPixels: Int) -> (width: Int, height: Int) {
+        let limit = max(16, maximumPixels)
+        let scale = min(1, (Double(limit) / Double(max(1, width * height))).squareRoot())
+        func even(_ value: Double) -> Int {
+            var result = max(2, Int(value.rounded()))
+            if result % 2 == 1 { result += 1 }
+            return result
+        }
+        return (even(Double(width) * scale), even(Double(height) * scale))
     }
 }
 

@@ -2,14 +2,14 @@
 import CoreMedia
 import Foundation
 
-/// 把叠加层画到屏幕帧上（画中画 + 鼠标点击高亮）。
+/// 把叠加层画到屏幕帧上（画中画 + 鼠标高亮/点击效果 + 指针）。
 ///
 /// 用 Core Image 一次完成「拷贝 + 叠加」：既不用手写逐行 memcpy，
 /// 也不用在位图上下文里纠结坐标系上下翻转（位图上下文和 Core Image 的原点方向
 /// 相反，是这类合成最容易出错的地方）。
 /// CIImage 从像素缓冲读进来时方向已经是对的，直接 `composited(over:)` 即可。
 ///
-/// **没有任何叠加内容时原样返回屏幕帧**：不开摄像头、不点鼠标的录制完全不产生额外开销。
+/// **没有任何叠加内容时原样返回屏幕帧**：不开摄像头、不开鼠标效果的录制完全不产生额外开销。
 final class RecordingFrameCompositor: @unchecked Sendable {
 
     /// 画中画小窗在画面里的位置与大小。
@@ -24,12 +24,42 @@ final class RecordingFrameCompositor: @unchecked Sendable {
         var cornerRadius: CGFloat = 18
     }
 
-    /// 一个点击高亮圈。
+    /// 一个点击效果。
     struct ClickMark {
-        /// 画面像素坐标（左上原点）
+        /// 点击处在画面里的位置（像素，左上原点）
         let point: CGPoint
         /// 点击后已经过去多久（秒）
         let age: TimeInterval
+    }
+
+    /// 这一帧的鼠标指针。飞书的鼠标高亮和点击效果都画在指针**下面**，
+    /// 所以指针不能交给系统画，要等效果画完自己补上去（见 `MousePointerTracker`）。
+    struct CursorMark {
+        /// 热点（箭头尖端）在画面里的位置（像素，左上原点）
+        let point: CGPoint
+        /// 热点在指针图像里的位置（像素）
+        let hotSpot: CGPoint
+        /// 指针图像要画成多大（像素）
+        let size: CGSize
+        /// 指针图像
+        let image: CGImage
+    }
+
+    /// 鼠标效果的外观，照飞书录屏的成片量的（2026-12-19）。
+    /// 单位是「点」，画的时候乘上画面每个点有几个像素。
+    enum PointerStyle {
+        /// 鼠标高亮：指针下面一个黑色的圆。半径（点）、不透明度
+        static let highlightRadius: CGFloat = 18.5
+        static let highlightAlpha: CGFloat = 0.09
+        /// 点击效果：浅灰的圆（187,190,196），不透明度 0.8，
+        /// 半径 7 点长到 12 点（长到头占总时长的七成），然后淡出。总时长见 `MouseClickTracker.highlightDuration`。
+        static let clickRed: CGFloat = 187.0 / 255
+        static let clickGreen: CGFloat = 190.0 / 255
+        static let clickBlue: CGFloat = 196.0 / 255
+        static let clickAlpha: CGFloat = 0.8
+        static let clickRadiusFrom: CGFloat = 7
+        static let clickRadiusTo: CGFloat = 12
+        static let clickGrowthShare: CGFloat = 0.7
     }
 
     /// 摄像头画面的三个效果（飞书录屏同款）。全关时合成链路和原来一字不差。
@@ -99,16 +129,20 @@ final class RecordingFrameCompositor: @unchecked Sendable {
     /// - Parameters:
     ///   - screen: 屏幕帧
     ///   - camera: 摄像头帧；nil 表示这一帧没有摄像头画面
-    ///   - clicks: 点击高亮圈；空数组表示没有
+    ///   - clicks: 还在显示的点击效果；空数组表示没有
+    ///   - cursor: 这一帧的鼠标指针；nil 表示不自己画指针
     ///   - cameraRotation: 摄像头画面需要旋转的角度（度）
+    ///   - pixelsPerPoint: 画面里一个点有几个像素（鼠标效果按点定大小，要靠它换算）
     /// - Returns: 合成后的帧；失败时退回原屏幕帧，绝不因为叠加层把录屏搞挂。
     func render(
         screen: CVPixelBuffer,
         camera: CVPixelBuffer?,
         clicks: [ClickMark] = [],
-        cameraRotation: CGFloat = 0
+        cursor: CursorMark? = nil,
+        cameraRotation: CGFloat = 0,
+        pixelsPerPoint: CGFloat = 1
     ) -> CVPixelBuffer {
-        guard camera != nil || !clicks.isEmpty else { return screen }
+        guard camera != nil || !clicks.isEmpty || cursor != nil else { return screen }
 
         lock.lock()
         let currentPool = pool
@@ -155,8 +189,15 @@ final class RecordingFrameCompositor: @unchecked Sendable {
             colorSpace: CGColorSpaceCreateDeviceRGB()
         )
 
-        if !clicks.isEmpty {
-            drawClickMarks(clicks, in: output, width: Int(bounds.width), height: Int(bounds.height))
+        if !clicks.isEmpty || cursor != nil {
+            drawPointerEffects(
+                clicks: clicks,
+                cursor: cursor,
+                in: output,
+                width: Int(bounds.width),
+                height: Int(bounds.height),
+                pixelsPerPoint: pixelsPerPoint
+            )
         }
         return output
     }
@@ -263,8 +304,15 @@ final class RecordingFrameCompositor: @unchecked Sendable {
         return result
     }
 
-    /// 画点击高亮圈：越点越淡、圈越滚越大，像系统自己的点击提示。
-    private func drawClickMarks(_ marks: [ClickMark], in buffer: CVPixelBuffer, width: Int, height: Int) {
+    /// 画鼠标效果，顺序照飞书：鼠标高亮 → 点击效果 → 指针本身（指针永远在最上面）。
+    private func drawPointerEffects(
+        clicks: [ClickMark],
+        cursor: CursorMark?,
+        in buffer: CVPixelBuffer,
+        width: Int,
+        height: Int,
+        pixelsPerPoint: CGFloat
+    ) {
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
         guard let base = CVPixelBufferGetBaseAddress(buffer),
@@ -279,25 +327,66 @@ final class RecordingFrameCompositor: @unchecked Sendable {
                       | CGBitmapInfo.byteOrder32Little.rawValue
               ) else { return }
 
-        for mark in marks {
-            let age = max(0, mark.age)
-            let alpha = max(0, 1 - age / 0.45) * 0.8
-            guard alpha > 0.01 else { continue }
-            let radius = 14 + age * 90
-            // 位图原点在左上，位图上下文的原点在左下，这里翻一下。
-            let centerX = CGFloat(mark.point.x)
-            let centerY = CGFloat(height) - CGFloat(mark.point.y)
-            let rect = CGRect(
-                x: centerX - radius,
-                y: centerY - radius,
-                width: radius * 2,
-                height: radius * 2
+        let scale = max(0.25, pixelsPerPoint)
+
+        if let cursor {
+            // 鼠标高亮：指针下面一个淡淡的黑圆
+            fillDisk(
+                in: context, height: height, center: cursor.point,
+                radius: PointerStyle.highlightRadius * scale,
+                red: 0, green: 0, blue: 0, alpha: PointerStyle.highlightAlpha
             )
-            context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: alpha * 0.22))
-            context.fillEllipse(in: rect)
-            context.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: alpha))
-            context.setLineWidth(max(2, radius * 0.14))
-            context.strokeEllipse(in: rect)
         }
+
+        let duration = MouseClickTracker.highlightDuration
+        for mark in clicks {
+            // 这一帧显示的时刻早于点击：点击还没发生，不画
+            guard mark.age >= 0 else { continue }
+            let progress = min(1, mark.age / duration)
+            let grown = min(1, progress / PointerStyle.clickGrowthShare)
+            let radius = (PointerStyle.clickRadiusFrom
+                + (PointerStyle.clickRadiusTo - PointerStyle.clickRadiusFrom) * grown) * scale
+            let fading = max(0, 1 - (progress - PointerStyle.clickGrowthShare) / (1 - PointerStyle.clickGrowthShare))
+            let alpha = PointerStyle.clickAlpha * fading
+            guard alpha > 0.005 else { continue }
+            fillDisk(
+                in: context, height: height, center: mark.point, radius: radius,
+                red: PointerStyle.clickRed, green: PointerStyle.clickGreen, blue: PointerStyle.clickBlue, alpha: alpha
+            )
+        }
+
+        if let cursor {
+            // 最后画指针。画面里坐标的原点在左上，位图上下文的原点在左下，纵向翻一下。
+            let left = cursor.point.x - cursor.hotSpot.x
+            let top = cursor.point.y - cursor.hotSpot.y
+            let rect = CGRect(
+                x: left,
+                y: CGFloat(height) - top - cursor.size.height,
+                width: cursor.size.width,
+                height: cursor.size.height
+            )
+            // 尺寸正好和图像的像素数一样就一个像素对一个像素地放，不做平滑（和系统自己画的一样清楚）
+            let exact = abs(cursor.size.width - CGFloat(cursor.image.width)) < 0.01
+                && abs(cursor.size.height - CGFloat(cursor.image.height)) < 0.01
+            context.interpolationQuality = exact ? .none : .high
+            context.draw(cursor.image, in: rect)
+        }
+    }
+
+    /// 在画面上画一个实心圆。`center` 是左上原点的像素坐标。
+    private func fillDisk(
+        in context: CGContext,
+        height: Int,
+        center: CGPoint,
+        radius: CGFloat,
+        red: CGFloat,
+        green: CGFloat,
+        blue: CGFloat,
+        alpha: CGFloat
+    ) {
+        let centerY = CGFloat(height) - center.y
+        let rect = CGRect(x: center.x - radius, y: centerY - radius, width: radius * 2, height: radius * 2)
+        context.setFillColor(CGColor(red: red, green: green, blue: blue, alpha: alpha))
+        context.fillEllipse(in: rect)
     }
 }

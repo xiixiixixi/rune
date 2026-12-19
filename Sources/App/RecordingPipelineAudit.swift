@@ -126,8 +126,10 @@ enum RecordingPipelineAudit {
 
         if let clickPoint {
             try? await Task.sleep(for: .milliseconds(1200))
+            // 记下发出点击这一刻的电脑时间：和成片时间轴对照用（页面上的时钟 → 帧 → 点击）
+            let clickWallTime = Date().timeIntervalSince1970
             postClick(at: clickPoint)
-            lines.append("已在 \(Int(clickPoint.x)),\(Int(clickPoint.y)) 模拟点击")
+            lines.append("已在 \(Int(clickPoint.x)),\(Int(clickPoint.y)) 模拟点击（电脑时间 \(String(format: "%.3f", clickWallTime))）")
         }
 
         try? await Task.sleep(for: .seconds(seconds))
@@ -139,6 +141,7 @@ enum RecordingPipelineAudit {
         lines.append("文件: \(url.path)")
         stopMouseMonitor()
         lines.append("全局监听到的鼠标按下次数: \(mouseCounter.value)")
+        lines += ScreenRecordingManager.shared.lastDiagnostics
 
         lines += await fileReport(url: url, requested: options)
         report(lines.joined(separator: "\n"))
@@ -172,11 +175,11 @@ enum RecordingPipelineAudit {
         }
         // 成片的编码参数：直接读文件里记的账（样本表），和飞书的做法逐项对照
         if let tables = MP4Tables.read(url: url), let video = tables.tracks.first(where: { $0.handler == "vide" }) {
-            let fitted = RecordingOutputRules.fitted(width: video.width, height: video.height)
-            lines.append("编码: \(video.format)，\(video.width)x\(video.height)，\(video.sampleCount) 帧（规则: H.264、最大 1920x1080）")
+            lines.append("编码: \(video.format)，\(video.width)x\(video.height)，\(video.sampleCount) 帧（规则: H.264、选区最大 1920x1080 点、像素数 = 点数 × 屏幕倍率）")
             lines.append("平均码率: \(String(format: "%.2f", video.bitsPerSecond / 1_000_000)) 兆比特/秒")
             lines.append(MediaReport.keyframeLine(video))
-            lines.append(MediaReport.dataRateLine(video, configuredBitRate: RecordingOutputRules.bitRate(width: fitted.width, height: fitted.height, fps: requested.fps)))
+            // 码率按成片的像素数算（帧率×宽×高÷5），成片多大就是多大
+            lines.append(MediaReport.dataRateLine(video, configuredBitRate: RecordingOutputRules.bitRate(width: video.width, height: video.height, fps: requested.fps)))
         }
 
         lines.append("实际生效: 扬声器=\(active.captureSystemAudio) 麦克风=\(active.captureMicrophone) "

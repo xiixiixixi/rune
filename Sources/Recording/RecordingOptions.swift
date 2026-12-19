@@ -23,7 +23,9 @@ struct RecordingOptions: Equatable, Sendable {
     var blurCameraBackground: Bool = false
     /// 显示鼠标指针。
     var showCursor: Bool = true
-    /// 鼠标点击高亮：点击处画一个圈（系统自带，不额外合成）。
+    /// 鼠标高亮 + 点击效果（飞书录屏同款，画法在 `RecordingFrameCompositor`）：
+    /// 指针下面一个淡淡的深色圆；点击处一个浅灰的圆，先长大再淡出。
+    /// 两者都画在指针下面，所以开着它时指针由 Rune 自己画（关掉它则还是系统画）。
     var highlightMouseClicks: Bool = false
     /// 帧率。
     var fps: Int = 30
