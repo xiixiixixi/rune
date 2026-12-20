@@ -276,3 +276,17 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
 THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+Rune's GIF encoder (`Sources/Recording/GIFEncoder.swift`) uses two 8×8 ordered-dither tables (`ff_dither_8x8_32`, `ff_dither_8x8_73`) together with their rounding constants, taken from the ordered-dither path for 8-bit RGB output in FFmpeg's `libswscale` (`libswscale/yuv2rgb.c` and the table definitions it uses). The tables and constants are used unmodified; no other FFmpeg code is included. FFmpeg is licensed under the GNU Lesser General Public License, version 2.1 or later.
+
+## FFmpeg (libswscale)
+
+Copyright (c) the FFmpeg developers (libswscale, among them Michael Niedermayer and Konstantin Shishkov)
+
+Licensed under the GNU Lesser General Public License, version 2.1 or later (the "License"); you may not use these files except in compliance with the License. You may obtain a copy of the License at
+
+https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+
+Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.
+
+The corresponding source is published by the FFmpeg project at https://ffmpeg.org/download.html.
