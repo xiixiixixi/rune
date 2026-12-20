@@ -173,7 +173,9 @@ enum RecordingPipelineAudit {
             let trackDuration = (try? await track.load(.timeRange))?.duration.seconds ?? 0
             lines.append("  音频轨 \(index + 1): 时长 \(String(format: "%.2f", trackDuration)) 秒")
         }
-        // 成片的编码参数：直接读文件里记的账（样本表），和飞书的做法逐项对照
+        // 成片的编码参数：直接读文件里记的账（样本表），和飞书的做法逐项对照。
+        // 读表的 MP4Tables / MediaReport 只在 DEBUG 里编（见 EncodingBenchmarkAudit），正式包不出这几行。
+        #if DEBUG
         if let tables = MP4Tables.read(url: url), let video = tables.tracks.first(where: { $0.handler == "vide" }) {
             lines.append("编码: \(video.format)，\(video.width)x\(video.height)，\(video.sampleCount) 帧（规则: H.264、选区最大 1920x1080 点、像素数 = 点数 × 屏幕倍率）")
             lines.append("平均码率: \(String(format: "%.2f", video.bitsPerSecond / 1_000_000)) 兆比特/秒")
@@ -181,6 +183,7 @@ enum RecordingPipelineAudit {
             // 码率按成片的像素数算（帧率×宽×高÷5），成片多大就是多大
             lines.append(MediaReport.dataRateLine(video, configuredBitRate: RecordingOutputRules.bitRate(width: video.width, height: video.height, fps: requested.fps)))
         }
+        #endif
 
         lines.append("实际生效: 扬声器=\(active.captureSystemAudio) 麦克风=\(active.captureMicrophone) "
             + "摄像头=\(active.captureCamera) 点击高亮=\(active.highlightMouseClicks)")
