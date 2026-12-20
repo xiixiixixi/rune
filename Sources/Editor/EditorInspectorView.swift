@@ -94,7 +94,7 @@ struct EditorInspectorView: View {
                                             get: { model.redactionDensity },
                                             set: { model.setRedactionDensity($0) }
                                         ),
-                                        in: 0.15...1,
+                                        in: 0...1,
                                         accessibilityLabel: "马赛克密度",
                                         accessibilityValue: "\(Int(model.redactionDensity * 100))%"
                                     )
@@ -568,17 +568,27 @@ private struct AnnotationTextStyleControls: View {
         RuneMenu(
             menuWidth: 230,
             entries: {
-                Self.fontFamilies.map { family in
+                // 第一项是系统字体（飞书同款：系统字体的 Medium 字重），下面是这台电脑上装的字体
+                let systemFont: RuneMenuEntry = .item(
+                    RuneMenuItem(
+                        AnnotationTextMetrics.systemFontLabel,
+                        isSelected: model.selectedTextFontName == AnnotationTextMetrics.defaultFontName
+                    ) {
+                        model.selectedTextFontName = AnnotationTextMetrics.defaultFontName
+                    }
+                )
+                let families: [RuneMenuEntry] = Self.fontFamilies.map { family in
                     .item(
                         RuneMenuItem(family, isSelected: model.selectedTextFontName == family) {
                             model.selectedTextFontName = family
                         }
                     )
                 }
+                return [systemFont] + families
             }
         ) {
             HStack(spacing: 6) {
-                Text(model.selectedTextFontName)
+                Text(AnnotationTextMetrics.fontDisplayName(model.selectedTextFontName))
                     .font(RuneFont.swiftUI(size: 12))
                     .foregroundStyle(RuneTheme.paperInk.opacity(0.8))
                     .lineLimit(1)

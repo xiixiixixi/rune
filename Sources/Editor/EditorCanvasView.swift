@@ -12,6 +12,12 @@ struct EditorCanvasView: View {
     private let minimumLongImageZoom: CGFloat = 0.25
     private let maximumLongImageZoom: CGFloat = 4
 
+    /// 图上所有的高亮 / 聚光（正在拖的那个排在最后）。飞书同款：它们共用一层压暗
+    private var spotlightItems: [AnnotationItem] {
+        let isSpotlight = { (item: AnnotationItem) in item.tool == .highlight || item.tool == .spotlight }
+        return model.items.filter(isSpotlight) + (model.draftItem.map { isSpotlight($0) ? [$0] : [] } ?? [])
+    }
+
     var body: some View {
         GeometryReader { proxy in
             if let sourceImage = model.sourceImage {
@@ -150,7 +156,8 @@ struct EditorCanvasView: View {
                                 boundaryFrame: canvasFrame
                             )
                         )
-                    }
+                    },
+                    spotlightPeers: spotlightItems
                 )
             }
             .allowsHitTesting(!model.isCropping)
@@ -183,7 +190,8 @@ struct EditorCanvasView: View {
                     allowsRedactionPreviewCaching: false,
                     text: .constant(draftItem.text),
                     onCommitText: {},
-                    onTextSizeChange: { _ in }
+                    onTextSizeChange: { _ in },
+                    spotlightPeers: spotlightItems
                 )
             }
 

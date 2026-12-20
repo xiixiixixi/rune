@@ -15,9 +15,23 @@ struct AnnotationItemView: View {
     let text: Binding<String>
     let onCommitText: () -> Void
     let onTextSizeChange: (CGSize) -> Void
+    /// 图上所有的高亮 / 聚光（含正在拖的那一个）。飞书同款：它们共用一层压暗——
+    /// 只有排在最前面的那个负责画压暗，亮区用全部的。不传 = 只有自己一个。
+    var spotlightPeers: [AnnotationItem] = []
 
     private var selectionOutset: CGFloat {
         item.tool == .text ? 0 : 5
+    }
+
+    private var spotlightLayerPeers: [AnnotationItem] {
+        spotlightPeers.isEmpty ? [item] : spotlightPeers
+    }
+
+    /// 画布上 1 个单位等于几个图片像素
+    private var unitsPerImagePixel: CGFloat {
+        guard originalImageSize.width > 0, imageFrame.width > 0 else { return 1 }
+        let scale = imageFrame.width / originalImageSize.width
+        return scale.isFinite && scale > 0 ? scale : 1
     }
 
     var body: some View {
@@ -32,12 +46,24 @@ struct AnnotationItemView: View {
                     viewBounds: viewBounds,
                     allowsCaching: allowsRedactionPreviewCaching
                 )
-            } else if item.tool == .spotlight {
+            } else if item.tool == .spotlight || item.tool == .highlight {
+                // 飞书同款：聚光 / 高亮 = 把整张图压暗、挖出一块亮区（聚光挖方框、高亮挖胶囊形，和成品一个画法），
+                // 图上所有聚光 / 高亮共用这一层压暗
                 SpotlightPreview(
-                    item: item,
-                    imageFrame: imageFrame,
+                    opacity: Double(spotlightLayerPeers.map(\.redactionDensity).max() ?? 0),
                     canvasFrame: canvasFrame ?? imageFrame,
-                    viewBounds: viewBounds
+                    holes: spotlightLayerPeers.map { peer in
+                        let rect = viewRect(peer.bounds)
+                        return SpotlightPreview.Hole(
+                            rect: rect,
+                            capsule: peer.tool == .highlight,
+                            radiusCap: AnnotationSpotlightMetrics.capsuleCornerRadiusPoints * 2
+                                * peer.annotationPixelsPerPoint * unitsPerImagePixel,
+                            minimum: AnnotationSpotlightMetrics.minimumHolePoints
+                                * peer.annotationPixelsPerPoint * unitsPerImagePixel
+                        )
+                    },
+                    drawsDim: spotlightLayerPeers.first?.id == item.id
                 )
             } else if item.tool.isFilledShape {
                 itemPath
@@ -45,23 +71,20 @@ struct AnnotationItemView: View {
             } else if item.tool == .numberedCircle {
                 NumberedCircleAnnotationView(item: item, viewBounds: viewBounds)
             } else if item.tool == .tag {
-                TagAnnotationCanvas(item: item, imageFrame: imageFrame)
+                TagAnnotationCanvas(item: item, imageFrame: imageFrame, unitsPerImagePixel: unitsPerImagePixel)
             } else if item.tool == .text {
                 AnnotationTextItemView(
                     item: item,
                     text: text,
                     viewBounds: viewBounds,
                     imageFrameHeight: imageFrame.height,
+                    unitsPerImagePixel: unitsPerImagePixel,
                     isEditing: isEditingText,
                     onCommit: onCommitText,
                     onSizeChange: onTextSizeChange
                 )
-            } else if item.tool == .highlight {
-                itemPath
-                    .fill(item.swatch.color.opacity(AnnotationHighlightMetrics.opacity))
-                    .blendMode(.multiply)
             } else if item.tool == .watermark {
-                TiledWatermarkView(item: item, imageFrame: imageFrame)
+                TiledWatermarkView(item: item, imageFrame: imageFrame, unitsPerImagePixel: unitsPerImagePixel)
             } else if item.tool == .arrow {
                 // 飞书同款：杆和头是一个实心轮廓
                 itemPath
@@ -272,6 +295,8 @@ private struct AnnotationTextItemView: View {
     let text: Binding<String>
     let viewBounds: CGRect
     let imageFrameHeight: CGFloat
+    /// 画布上 1 个图片像素等于几个视图单位
+    let unitsPerImagePixel: CGFloat
     let isEditing: Bool
     let onCommit: () -> Void
     let onSizeChange: (CGSize) -> Void
@@ -279,9 +304,14 @@ private struct AnnotationTextItemView: View {
     var body: some View {
         AnnotationTextBoxView(
             text: text,
-            font: item.resolvedFont(size: fontSize),
+            font: item.resolvedFont(
+                size: fontSize,
+                pixelsPerPoint: item.annotationPixelsPerPoint * max(unitsPerImagePixel, 1e-6)
+            ),
+            chinesePixelSize: fontSize,
+            isBold: item.isBold,
             textColor: item.swatch.nsColor,
-            shadow: AnnotationTextMetrics.textShadow,
+            shadow: AnnotationTextMetrics.textShadow(for: item.swatch),
             isUnderline: item.isUnderline,
             alignment: item.textAlignment,
             isEditing: isEditing,
@@ -301,8 +331,13 @@ private struct AnnotationTextBoxView: NSViewRepresentable {
     @Binding var text: String
 
     let font: NSFont
+    /// 飞书同款的中文字号来源：名义字号的像素数（视图单位）向下取整后交给苹方。系统字体的英文字号比它小 2 %，
+    /// 所以不能从 font 的字号倒推。
+    let chinesePixelSize: CGFloat
+    let isBold: Bool
     let textColor: NSColor
-    let shadow: NSShadow
+    /// 飞书同款：只有黑色、灰色的字带一圈白色柔光，其余颜色没有阴影
+    let shadow: NSShadow?
     let isUnderline: Bool
     let alignment: NSTextAlignment
     let isEditing: Bool
@@ -354,6 +389,7 @@ private struct AnnotationTextBoxView: NSViewRepresentable {
             Task { @MainActor in
                 scrollView.layoutSubtreeIfNeeded()
                 self.updateTextViewFrame(textView, in: scrollView)
+                self.restyle(textView, coordinator: context.coordinator)
                 textView.window?.makeFirstResponder(textView)
                 self.reportSize(textView)
             }
@@ -368,6 +404,7 @@ private struct AnnotationTextBoxView: NSViewRepresentable {
         context.coordinator.text = $text
         context.coordinator.onCommit = onCommit
         context.coordinator.onSizeChange = onSizeChange
+        context.coordinator.isBold = isBold
 
         textView.isEditable = isEditing
         textView.isSelectable = isEditing
@@ -387,7 +424,7 @@ private struct AnnotationTextBoxView: NSViewRepresentable {
             }
         }
 
-        applyStyle(to: textView)
+        restyle(textView, coordinator: context.coordinator)
 
         if isEditing && textView.window?.firstResponder !== textView {
             Task { @MainActor in
@@ -403,12 +440,13 @@ private struct AnnotationTextBoxView: NSViewRepresentable {
             // 新宽度完成布局后再测一次，旧窄框产生的换行高度才能及时回落。
             scrollView.layoutSubtreeIfNeeded()
             self.updateTextViewFrame(textView, in: scrollView)
+            self.restyle(textView, coordinator: context.coordinator)
             self.reportSize(textView)
         }
     }
 
     private func reportSize(_ textView: NSTextView) {
-        onSizeChange(Self.measuredTextSize(for: textView))
+        onSizeChange(Self.measuredTextSize(for: textView, isBold: isBold, chinesePixelSize: chinesePixelSize))
     }
 
     private func updateTextViewFrame(_ textView: NSTextView, in scrollView: NSScrollView) {
@@ -426,7 +464,7 @@ private struct AnnotationTextBoxView: NSViewRepresentable {
         )
     }
 
-    static func measuredTextSize(for textView: NSTextView) -> CGSize {
+    static func measuredTextSize(for textView: NSTextView, isBold: Bool, chinesePixelSize: CGFloat) -> CGSize {
         let font = textView.font ?? NSFont.systemFont(ofSize: AnnotationTextMetrics.minimumFontSize)
         let lineHeight = ceil(font.ascender - font.descender + font.leading)
         let lineCount = CGFloat(AnnotationTextMetrics.lineCount(for: textView.string))
@@ -439,20 +477,52 @@ private struct AnnotationTextBoxView: NSViewRepresentable {
         attributes[.paragraphStyle] = paragraphStyle
 
         let measuredString = textView.string.isEmpty ? " " : textView.string
-        let attributedText = NSAttributedString(string: measuredString, attributes: attributes)
+        // 飞书同款：中文用苹方、字号取整后量宽度——编辑时看到的宽度和换行才和存出来的图一致
+        let laidOut = AnnotationTextMetrics.feishuText(
+            measuredString,
+            font: font,
+            bold: isBold,
+            attributes: attributes,
+            chineseSize: chinesePixelSize
+        )
+        guard laidOut.hasChinese else {
+            return measure(laidOut.attributed, lineUnit: lineHeight, lineCount: lineCount, viewWidth: textView.bounds.width)
+        }
+        // 含中文时行距固定成主字体的行高（文字框里每一行钉的就是这个高度，成品也是，见 Coordinator）
+        let pitch = AnnotationTextMetrics.layoutLineHeight(of: font)
+        paragraphStyle.minimumLineHeight = pitch
+        paragraphStyle.maximumLineHeight = pitch
+        attributes[.paragraphStyle] = paragraphStyle
+        let pinned = AnnotationTextMetrics.feishuText(measuredString, font: font, bold: isBold, attributes: attributes, chineseSize: chinesePixelSize).attributed
+        return measure(pinned, lineUnit: pitch, lineCount: lineCount, viewWidth: textView.bounds.width)
+    }
+
+    private static func measure(_ attributedText: NSAttributedString, lineUnit: CGFloat, lineCount: CGFloat, viewWidth: CGFloat) -> CGSize {
         let naturalRect = attributedText.boundingRect(
             with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading]
         )
         // 宽度按实际内容扩展；靠边放不下时用文字框当前宽度计算换行高度。
         let wrappedRect = attributedText.boundingRect(
-            with: CGSize(width: max(textView.bounds.width, 1), height: CGFloat.greatestFiniteMagnitude),
+            with: CGSize(width: max(viewWidth, 1), height: CGFloat.greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading]
         )
         return CGSize(
             width: ceil(naturalRect.width) + 2,
-            height: max(ceil(wrappedRect.height), lineHeight * lineCount)
+            height: max(ceil(wrappedRect.height), lineUnit * lineCount)
         )
+    }
+
+    /// 排版收尾（要在文字框宽度定下来之后做）：基础样式 → 中文换成苹方 → 行的位置钉到成品的位置
+    private func restyle(_ textView: NSTextView, coordinator: Coordinator) {
+        coordinator.font = font
+        coordinator.chinesePixelSize = chinesePixelSize
+        if textView.layoutManager?.delegate !== coordinator {
+            textView.layoutManager?.delegate = coordinator
+        }
+        applyStyle(to: textView)
+        applyChineseFonts(to: textView)
+        coordinator.pinLines(in: textView)
     }
 
     private func applyStyle(to textView: NSTextView) {
@@ -463,9 +533,11 @@ private struct AnnotationTextBoxView: NSViewRepresentable {
         var attributes: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: textColor,
-            .paragraphStyle: paragraphStyle,
-            .shadow: shadow
+            .paragraphStyle: paragraphStyle
         ]
+        if let shadow {
+            attributes[.shadow] = shadow
+        }
         if isUnderline {
             attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
         }
@@ -482,7 +554,8 @@ private struct AnnotationTextBoxView: NSViewRepresentable {
         textView.typingAttributes = attributes
         textView.textContainer?.lineBreakMode = .byWordWrapping
 
-        guard !textView.string.isEmpty, fontChanged || colorChanged || alignmentChanged || wrappingChanged else { return }
+        guard !textView.string.isEmpty,
+              fontChanged || colorChanged || alignmentChanged || wrappingChanged else { return }
 
         let selectedRanges = textView.selectedRanges
         textView.textStorage?.setAttributes(
@@ -493,11 +566,53 @@ private struct AnnotationTextBoxView: NSViewRepresentable {
         textView.needsDisplay = true
     }
 
+    /// 飞书同款：中文单独用苹方、字号向下取整（AnnotationTextMetrics.feishuText）。编辑器里的文字框默认只有一种字体，
+    /// 不补这一步的话，编辑时看到的中文会比存出来的图宽 3% 左右，换行位置也可能对不上。
+    /// 只改字体这一个属性，输入法组字时加的下划线等标记不动；字体已经都对的时候就什么都不碰。
+    /// 中文删光了的时候，把之前换成苹方的那几段改回主字体。
+    private func applyChineseFonts(to textView: NSTextView) {
+        guard let storage = textView.textStorage, !textView.string.isEmpty else { return }
+        let laidOut = AnnotationTextMetrics.feishuText(textView.string, font: font, bold: isBold, attributes: [:], chineseSize: chinesePixelSize)
+        let whole = NSRange(location: 0, length: laidOut.attributed.length)
+        guard laidOut.hasChinese else {
+            var location = 0
+            while location < whole.length {
+                var runRange = NSRange(location: location, length: 0)
+                let current = storage.attribute(.font, at: location, longestEffectiveRange: &runRange, in: whole) as? NSFont
+                if current != font {
+                    storage.addAttribute(.font, value: font, range: runRange)
+                    textView.needsDisplay = true
+                }
+                location = runRange.location + max(runRange.length, 1)
+            }
+            return
+        }
+        var location = 0
+        while location < whole.length {
+            var runRange = NSRange(location: location, length: 0)
+            guard let runFont = laidOut.attributed.attribute(.font, at: location, effectiveRange: &runRange) as? NSFont else { break }
+            var sameRange = NSRange(location: location, length: 0)
+            let current = storage.attribute(.font, at: location, longestEffectiveRange: &sameRange, in: runRange) as? NSFont
+            if current != runFont || sameRange.length < runRange.length {
+                storage.addAttribute(.font, value: runFont, range: runRange)
+                textView.needsDisplay = true
+            }
+            location = runRange.location + runRange.length
+        }
+    }
+
     @MainActor
-    final class Coordinator: NSObject, NSTextViewDelegate {
+    final class Coordinator: NSObject, NSTextViewDelegate, NSLayoutManagerDelegate {
         var text: Binding<String>
         var onCommit: () -> Void
         var onSizeChange: (CGSize) -> Void
+        var isBold = false
+        /// 中文字号的来源（名义字号的像素数，视图单位），见 AnnotationTextBoxView.chinesePixelSize
+        var chinesePixelSize: CGFloat = 0
+        /// 现在的主字体：行高和基线的规矩按它算
+        var font = NSFont.systemFont(ofSize: AnnotationTextMetrics.minimumFontSize)
+        /// 文字里有没有中文。有的话文字框每一行都钉到成品的位置（见下面的 layoutManager(_:shouldSetLineFragmentRect:…)）
+        private var pinsLines = false
         weak var textView: NSTextView?
 
         init(text: Binding<String>, onCommit: @escaping () -> Void, onSizeChange: @escaping (CGSize) -> Void) {
@@ -516,8 +631,55 @@ private struct AnnotationTextBoxView: NSViewRepresentable {
             onCommit()
         }
 
+        /// 飞书同款：含中文的字，每一行都钉成成品的排法——
+        /// 行高 = 主字体一行的高度（系统字体 16.67 / 21.67 / 32 / 48 像素四档是 20 / 26 / 38 / 56），
+        /// 基线 = 行顶 + 主字体的上升高度取整（16 / 21 / 31 / 46），和成品 AnnotationDrawing.drawText 是同一个规矩。
+        /// 不钉的话，文字框按「这一行里最高的那个字体」放基线：中文（苹方）的上升高度比系统字体大
+        /// （16 像素时 16.96 对 16.11，48 像素时 50.88 对 46.4），带中文的行会往下掉 1–5 像素，行距也变松。
+        /// 纯西文不钉（返回 false），排法和以前完全一样。
+        /// 排版引擎只在主线程上回调这里；这个协议方法本身没标主线程，所以写成 nonisolated、进来再声明「现在就是主线程」。
+        nonisolated func layoutManager(
+            _ layoutManager: NSLayoutManager,
+            shouldSetLineFragmentRect lineFragmentRect: UnsafeMutablePointer<NSRect>,
+            lineFragmentUsedRect: UnsafeMutablePointer<NSRect>,
+            baselineOffset: UnsafeMutablePointer<CGFloat>,
+            in textContainer: NSTextContainer,
+            forGlyphRange glyphRange: NSRange
+        ) -> Bool {
+            // 指针不进主线程那一段：先把现成的值抄出来，算完再写回去
+            let proposed = lineFragmentRect.pointee
+            let used = lineFragmentUsedRect.pointee
+            let pin: (pitch: CGFloat, ascent: CGFloat)? = MainActor.assumeIsolated {
+                guard pinsLines else { return nil }
+                let pitch = AnnotationTextMetrics.layoutLineHeight(of: font)
+                guard pitch > 0 else { return nil }
+                return (pitch, AnnotationTextMetrics.layoutAscent(of: font))
+            }
+            guard let pin else { return false }
+            baselineOffset.pointee = pin.ascent
+            lineFragmentRect.pointee = CGRect(x: proposed.minX, y: proposed.minY, width: proposed.width, height: pin.pitch)
+            lineFragmentUsedRect.pointee = CGRect(x: used.minX, y: used.minY, width: used.width, height: pin.pitch)
+            return true
+        }
+
+        /// 按「现在这段字有没有中文」决定钉不钉。变了的时候让文字框整段重新排一遍，旧排法才不会留下来。
+        func pinLines(in textView: NSTextView) {
+            let pins = AnnotationTextMetrics.feishuText(
+                textView.string, font: font, bold: isBold, attributes: [:], chineseSize: chinesePixelSize
+            ).hasChinese
+            guard pins != pinsLines else { return }
+            pinsLines = pins
+            if let layoutManager = textView.layoutManager {
+                layoutManager.invalidateLayout(
+                    forCharacterRange: NSRange(location: 0, length: layoutManager.attributedString().length),
+                    actualCharacterRange: nil
+                )
+            }
+            textView.needsDisplay = true
+        }
+
         private func reportSize(_ textView: NSTextView) {
-            onSizeChange(AnnotationTextBoxView.measuredTextSize(for: textView))
+            onSizeChange(AnnotationTextBoxView.measuredTextSize(for: textView, isBold: isBold, chinesePixelSize: chinesePixelSize))
         }
     }
 }
@@ -565,11 +727,16 @@ private struct RedactionPreview: View {
 
     var body: some View {
         if let redactedImage = redactedPreview {
-            Image(nsImage: redactedImage)
-                .interpolation(item.tool == .pixelate ? .none : .medium)
-                .resizable()
-                .frame(width: max(viewBounds.width, 1), height: max(viewBounds.height, 1))
-                .position(x: viewBounds.midX, y: viewBounds.midY)
+            // 预览图是按原图分辨率算好的，只覆盖「选区 ∩ 图片」那一块（拖出图片边界的部分不处理，和存出来的图一样），
+            // 所以画在这块重叠区域上，显示时只是缩放。画到整个选区上的话，拖出图片边界的马赛克在编辑器里会错位、被拉宽。
+            let visible = viewBounds.intersection(imageFrame)
+            if visible.width > 0, visible.height > 0 {
+                Image(nsImage: redactedImage)
+                    .interpolation(.medium)
+                    .resizable()
+                    .frame(width: max(visible.width, 1), height: max(visible.height, 1))
+                    .position(x: visible.midX, y: visible.midY)
+            }
         }
     }
 
@@ -580,7 +747,7 @@ private struct RedactionPreview: View {
                 tool: item.tool,
                 density: item.redactionDensity,
                 normalizedBounds: item.bounds,
-                viewScale: viewScale,
+                pixelsPerPoint: item.annotationPixelsPerPoint,
                 allowsCaching: allowsCaching
             )
         }
@@ -590,13 +757,9 @@ private struct RedactionPreview: View {
             density: item.redactionDensity,
             normalizedBounds: item.bounds,
             originalImageSize: originalImageSize,
-            allowsCaching: allowsCaching
+            allowsCaching: allowsCaching,
+            pixelsPerPoint: item.annotationPixelsPerPoint
         )
-    }
-
-    private var viewScale: CGFloat {
-        guard originalImageSize.width > 0 else { return 1 }
-        return imageFrame.width / originalImageSize.width
     }
 }
 
@@ -645,23 +808,46 @@ private enum AnnotationSelectionStyle {
 }
 
 private struct SpotlightPreview: View {
-    let item: AnnotationItem
-    let imageFrame: CGRect
+    /// 这一层压暗里的一个亮区（画布坐标）
+    struct Hole {
+        let rect: CGRect
+        let capsule: Bool
+        /// 胶囊圆角的最大直径（画布单位）= 32 点
+        let radiusCap: CGFloat
+        /// 宽或高不到它就不挖洞（画布单位）
+        let minimum: CGFloat
+    }
+
+    let opacity: Double
     let canvasFrame: CGRect
-    let viewBounds: CGRect
+    let holes: [Hole]
+    /// 只有排在最前面的那个高亮负责画压暗，其余的是一张透明视图（选框还要落在它上面）
+    let drawsDim: Bool
 
     var body: some View {
         Canvas { context, size in
+            guard drawsDim else { return }
             let overlayRect = CGRect(origin: .zero, size: size)
             var overlayPath = Path(overlayRect)
-            let cutoutRect = CGRect(
-                x: viewBounds.minX - canvasFrame.minX,
-                y: viewBounds.minY - canvasFrame.minY,
-                width: viewBounds.width,
-                height: viewBounds.height
-            )
-            overlayPath.addRect(cutoutRect)
-            context.fill(overlayPath, with: .color(.black.opacity(Double(item.redactionDensity))), style: FillStyle(eoFill: true))
+            // 飞书同款：高亮挖胶囊（圆角 = 宽、高里短的那边的一半，最多 16 点——和成品 AnnotationDrawing 同一个规矩），
+            // 聚光挖方框；宽或高不到 9 点就不挖洞，整张图一样暗
+            for hole in holes {
+                let cutoutRect = CGRect(
+                    x: hole.rect.minX - canvasFrame.minX,
+                    y: hole.rect.minY - canvasFrame.minY,
+                    width: hole.rect.width,
+                    height: hole.rect.height
+                )
+                if cutoutRect.width >= hole.minimum, cutoutRect.height >= hole.minimum {
+                    if hole.capsule {
+                        let radius = min(cutoutRect.width, cutoutRect.height, hole.radiusCap) / 2
+                        overlayPath.addRoundedRect(in: cutoutRect, cornerSize: CGSize(width: radius, height: radius))
+                    } else {
+                        overlayPath.addRect(cutoutRect)
+                    }
+                }
+            }
+            context.fill(overlayPath, with: .color(.black.opacity(opacity)), style: FillStyle(eoFill: true))
         }
         .frame(width: canvasFrame.width, height: canvasFrame.height)
         .position(x: canvasFrame.midX, y: canvasFrame.midY)
@@ -669,125 +855,52 @@ private struct SpotlightPreview: View {
     }
 }
 
-/// 编辑器里的斜排水印预览：与保存烘焙（AnnotationDrawing.drawWatermark）
-/// 同一套角度、间距、隔行错位参数，保证所见即所得。
+/// 编辑器里的全图水印：直接调 AnnotationDrawing.drawWatermark（和成品同一套排布、字号、角度），
+/// 编辑器里看到的就是导出后的样子。
 private struct TiledWatermarkView: View {
     let item: AnnotationItem
     let imageFrame: CGRect
+    let unitsPerImagePixel: CGFloat
 
     var body: some View {
-        Canvas { context, _ in
-            let text = item.text.trimmingCharacters(in: .newlines)
-            guard !text.isEmpty else { return }
-
-            let fontSize = max(
-                item.textLineHeight * imageFrame.height * AnnotationTextMetrics.fontScale,
-                9
-            )
-            let font = RuneFont.swiftUI(size: fontSize, weight: item.isBold ? .semibold : .regular)
-            let color = item.swatch.color.opacity(Double(item.redactionDensity))
-            let resolved = context.resolve(Text(text).font(font).foregroundColor(color))
-            let measured = resolved.measure(in: CGSize(width: .greatestFiniteMagnitude, height: fontSize * 2))
-            guard measured.width > 1, measured.height > 1 else { return }
-
-            let stepX = measured.width + fontSize * AnnotationWatermarkMetrics.spacingScaleX
-            let stepY = measured.height + fontSize * AnnotationWatermarkMetrics.spacingScaleY
-            guard stepX > 1, stepY > 1 else { return }
-
-            let diagonal = hypot(imageFrame.width, imageFrame.height) + stepX
-            let columns = Int(ceil(diagonal / stepX))
-            let rows = Int(ceil((imageFrame.height + diagonal) / stepY))
-            guard columns > 0, columns < 512, rows > 0, rows < 512 else { return }
-
-            context.drawLayer { layer in
-                layer.clip(to: Path(CGRect(origin: .zero, size: CGSize(width: imageFrame.width, height: imageFrame.height))))
-                layer.translateBy(x: imageFrame.width / 2, y: imageFrame.height / 2)
-                layer.rotate(by: Angle(radians: AnnotationWatermarkMetrics.tiltAngle))
-
-                let startY = -CGFloat(rows - 1) * stepY / 2
-                let startX = -CGFloat(columns) * stepX / 2
-                for row in 0..<rows {
-                    let rowOffset = (row % 2 == 1) ? stepX / 2 : 0
-                    for column in 0...columns {
-                        layer.draw(
-                            resolved,
-                            at: CGPoint(
-                                x: startX + CGFloat(column) * stepX + rowOffset + measured.width / 2,
-                                y: startY + CGFloat(row) * stepY + measured.height / 2
-                            )
-                        )
-                    }
-                }
+        Canvas { context, size in
+            guard size.height > 0 else { return }
+            // Canvas 给的 CGContext：坐标已经是左上角原点（路径直接画位置就对），但变换矩阵是正的，
+            // 所以要告诉 drawWatermark「这本来就是 Y-down」，它才会把字翻成正立（实测：不说明的话字头朝下）
+            context.withCGContext { ctx in
+                AnnotationDrawing.drawWatermark(
+                    item,
+                    imageRect: imageFrame,
+                    unitsPerImagePixel: unitsPerImagePixel,
+                    context: ctx,
+                    baseIsTopDown: true
+                )
             }
         }
         .allowsHitTesting(false)
     }
 }
 
-
-/// 指向性标注气泡（飞书「标签」同款）：锚点红点 + 深色圆角气泡 + 指向锚点的三角尖。
-/// 与 AnnotationDrawing 的成品烘焙保持同一套几何，编辑器里看到的就是导出后的样子。
+/// 指向性标注气泡（飞书「标签」同款）：圆点 + 小尾巴 + 深色气泡 + 白色的字。
+/// 直接调 AnnotationDrawing.drawTag，和成品同一套几何。
 private struct TagAnnotationCanvas: View {
     let item: AnnotationItem
     let imageFrame: CGRect
+    let unitsPerImagePixel: CGFloat
 
     var body: some View {
-        Canvas { context, _ in
-            let bubble = CGRect(
-                x: imageFrame.minX + item.rect.minX * imageFrame.width,
-                y: imageFrame.minY + item.rect.minY * imageFrame.height,
-                width: item.rect.width * imageFrame.width,
-                height: item.rect.height * imageFrame.height
-            )
-            let anchor = item.points.first.map { point in
-                CGPoint(
-                    x: imageFrame.minX + point.x * imageFrame.width,
-                    y: imageFrame.minY + point.y * imageFrame.height
+        Canvas { context, size in
+            guard size.height > 0 else { return }
+            // 同 TiledWatermarkView：坐标已经是 Y-down、矩阵是正的，要说明 baseIsTopDown 字才正立
+            context.withCGContext { ctx in
+                AnnotationDrawing.drawTag(
+                    item,
+                    imageRect: imageFrame,
+                    unitsPerImagePixel: unitsPerImagePixel,
+                    context: ctx,
+                    baseIsTopDown: true
                 )
-            } ?? CGPoint(x: bubble.minX, y: bubble.midY)
-            guard bubble.width > 0.5, bubble.height > 0.5 else { return }
-
-            var tail = Path()
-            let towardsAnchor = anchor.x < bubble.midX
-            let baseX = towardsAnchor ? bubble.minX : bubble.maxX
-            let tipX = towardsAnchor ? baseX - bubble.width * 0.16 : baseX + bubble.width * 0.16
-            let halfHeight = bubble.height * 0.22
-            tail.move(to: CGPoint(x: baseX, y: bubble.midY - halfHeight))
-            tail.addLine(to: CGPoint(x: tipX, y: anchor.y))
-            tail.addLine(to: CGPoint(x: baseX, y: bubble.midY + halfHeight))
-            tail.closeSubpath()
-            context.fill(tail, with: .color(Color(nsColor: AnnotationTagMetrics.bubbleColor)))
-
-            let corner = min(bubble.height * 0.24, 14)
-            var body = Path()
-            body.addRoundedRect(in: bubble, cornerSize: CGSize(width: corner, height: corner))
-            context.fill(body, with: .color(Color(nsColor: AnnotationTagMetrics.bubbleColor)))
-
-            let dotRadius = imageFrame.height * AnnotationTagMetrics.normalizedDotDiameter / 2
-            if dotRadius > 0.4 {
-                let dot = Path(ellipseIn: CGRect(
-                    x: anchor.x - dotRadius,
-                    y: anchor.y - dotRadius,
-                    width: dotRadius * 2,
-                    height: dotRadius * 2
-                ))
-                context.fill(dot, with: .color(Color(nsColor: AnnotationTagMetrics.dotColor)))
             }
-
-            let text = item.text.trimmingCharacters(in: .newlines)
-            guard !text.isEmpty else { return }
-            let inset = bubble.height * 0.15
-            let textRect = bubble.insetBy(dx: inset, dy: inset * 0.7)
-            guard textRect.width > 1, textRect.height > 1 else { return }
-            let fontSize = max(item.textLineHeight * imageFrame.height * AnnotationTextMetrics.fontScale, 9)
-            var attributed = AttributedString(text)
-            attributed.font = item.resolvedFont(size: fontSize)
-            attributed.foregroundColor = Color(nsColor: AnnotationTagMetrics.textColor)
-            let paragraph = NSMutableParagraphStyle()
-            paragraph.alignment = .center
-            paragraph.lineBreakMode = .byWordWrapping
-            attributed.paragraphStyle = paragraph
-            context.draw(context.resolve(Text(attributed)), in: textRect)
         }
     }
 }

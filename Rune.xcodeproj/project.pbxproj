@@ -69,6 +69,7 @@
 		B2303C2DBAF1623A82CFF3BD /* Fonts in Resources */ = {isa = PBXBuildFile; fileRef = F163481F48D8AF89F12938CF /* Fonts */; };
 		B897CE871C1A4C4D7C01ABFF /* PreferencesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 841E8B1EC4238DF253B1472C /* PreferencesView.swift */; };
 		B973AF76844FFCFD0ED5126F /* AnnotationRedactionImageProcessor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56522B0EE33188B7E6F3D53E /* AnnotationRedactionImageProcessor.swift */; };
+		2E8D6F4B1C9A7530D7B5E2F8 /* AnnotationRedactionRendering.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C3E9B1A4D2F8065B9E7C1A3 /* AnnotationRedactionRendering.swift */; };
 		BA0382D0D173EECDE4CB1DBA /* EditorCanvasView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE957D2FDAE8A89A35B667AE /* EditorCanvasView.swift */; };
 		BB79BDBA32F3D73785F9E2E0 /* ConfirmToolbarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2DC7FD5B8C896BE2C170A194 /* ConfirmToolbarView.swift */; };
 		BE4EB0EEB75F19FB0C6FB166 /* ToastWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76FD8929A8FB189C7AC7F256 /* ToastWindow.swift */; };
@@ -126,6 +127,7 @@
 		542E0F3BE51FD6FF0FB36FD6 /* UpdateWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateWindow.swift; sourceTree = "<group>"; };
 		54F17EA97B02FB0B141944ED /* AnnotationItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnnotationItem.swift; sourceTree = "<group>"; };
 		56522B0EE33188B7E6F3D53E /* AnnotationRedactionImageProcessor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnnotationRedactionImageProcessor.swift; sourceTree = "<group>"; };
+		7C3E9B1A4D2F8065B9E7C1A3 /* AnnotationRedactionRendering.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnnotationRedactionRendering.swift; sourceTree = "<group>"; };
 		5A563FA4711F8AE1E6829F1B /* RuneTypography.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuneTypography.swift; sourceTree = "<group>"; };
 		5CC0493D1D46E64F04B66339 /* CaptureMode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureMode.swift; sourceTree = "<group>"; };
 		5D5C8B4474CA7EA56FA02695 /* EditorInspectorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorInspectorView.swift; sourceTree = "<group>"; };
@@ -359,6 +361,7 @@
 				60AE0C7CCD280A0FE5CAA99C /* AnnotationItemView.swift */,
 				42F1A45A6C3CF47FF3629C01 /* AnnotationKeyboard.swift */,
 				56522B0EE33188B7E6F3D53E /* AnnotationRedactionImageProcessor.swift */,
+				7C3E9B1A4D2F8065B9E7C1A3 /* AnnotationRedactionRendering.swift */,
 				DE957D2FDAE8A89A35B667AE /* EditorCanvasView.swift */,
 				5D5C8B4474CA7EA56FA02695 /* EditorInspectorView.swift */,
 				9BE869366D04F8A5497A5885 /* EditorModel.swift */,
@@ -502,6 +505,7 @@
 				50C70048641234A009DE4EE7 /* AnnotationItemView.swift in Sources */,
 				F0876E70E1250229397B70F3 /* AnnotationKeyboard.swift in Sources */,
 				B973AF76844FFCFD0ED5126F /* AnnotationRedactionImageProcessor.swift in Sources */,
+				2E8D6F4B1C9A7530D7B5E2F8 /* AnnotationRedactionRendering.swift in Sources */,
 				39F7F083DE82F98668EB52C5 /* AppPreferences.swift in Sources */,
 				372E01A84784CF1181952137 /* AudioSampleConverter.swift in Sources */,
 				2B673EE1718B311ACA59F7BF /* BackgroundStyle.swift in Sources */,

@@ -35,11 +35,12 @@ final class EditorModel {
     var selectedTool: AnnotationTool = .rectangle
     var selectedSwatch: AnnotationSwatch = .red
     var strokeWidth: CGFloat = 4
-    var redactionDensity: CGFloat = 0.55
+    // 马赛克 / 模糊的「密度」默认 99 %：飞书滑杆不动时就是 99 %
+    var redactionDensity: CGFloat = AnnotationRedactionStrength.defaultDensity(for: .pixelate)
 
     var textFontName: String = AnnotationTextMetrics.defaultFontName
     var textFontSize: CGFloat = 24
-    var textIsBold: Bool = true
+    var textIsBold: Bool = false
     var textIsItalic: Bool = false
     var textIsUnderline: Bool = false
     var textAlignment: NSTextAlignment = .left
@@ -90,9 +91,9 @@ final class EditorModel {
 
     var isRedactionStyleAvailable: Bool {
         if selectedItems.isEmpty {
-            return inspectedTool?.isRedactionTool == true || inspectedTool == .spotlight
+            return inspectedTool.map { $0.usesRedactionStrength } == true
         }
-        return selectedItems.contains { $0.tool.isRedactionTool || $0.tool == .spotlight }
+        return selectedItems.contains { $0.tool.usesRedactionStrength }
     }
 
     var isTextStyleAvailable: Bool {
@@ -327,6 +328,10 @@ final class EditorModel {
 
     func setRedactionDensity(_ density: CGFloat) {
         redactionDensity = density
+        // 飞书同款：调过的强度记下来，下次新建马赛克 / 模糊 / 高亮 / 聚光就用这个值
+        if let tool = inspectedTool, tool.usesRedactionStrength {
+            AnnotationRedactionStrength.rememberDensity(density, for: tool)
+        }
         if !selectedItemIDs.isEmpty {
             history.push(items)
             updateSelectedItems { item in item.redactionDensity = density }
@@ -670,7 +675,7 @@ final class EditorModel {
         case .select: return
         case .text: itemRect = defaultTextRect(at: point, lineHeight: textLineHeight, within: allowedBounds, imageFrame: imageFrame)
         case .numberedCircle: itemRect = AnnotationNumberedCircleMetrics.defaultRect(centeredAt: point, imageSize: imageSize, within: allowedBounds)
-        case .tag: itemRect = AnnotationTagMetrics.defaultRect(anchor: point, within: allowedBounds)
+        case .tag: itemRect = AnnotationTagMetrics.defaultRect(anchor: point, imageSize: imageSize)
         case .watermark: itemRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         case .rectangle, .filledRectangle, .ellipse, .highlight, .line, .arrow, .freehand, .pixelate, .blur, .spotlight:
             itemRect = CGRect(origin: point, size: .zero)
@@ -678,20 +683,34 @@ final class EditorModel {
         let itemText = selectedTool == .numberedCircle
             ? "\(nextNumberedCircleValue)"
             : (selectedTool == .watermark ? AnnotationWatermarkMetrics.defaultText() : "")
+        // 标签和水印的字号固定（飞书没有字号选项）：标签 16 像素、水印 13 像素
+        let itemLineHeight: CGFloat
+        switch selectedTool {
+        case .watermark: itemLineHeight = AnnotationWatermarkMetrics.normalizedLineHeight(imagePixelHeight: imageSize.height)
+        case .tag: itemLineHeight = AnnotationTagMetrics.normalizedLineHeight(imagePixelHeight: imageSize.height)
+        default: itemLineHeight = textLineHeight
+        }
 
         draftItem = AnnotationItem(
             tool: selectedTool, rect: itemRect, points: initialPoints(for: selectedTool, at: point),
             swatch: selectedSwatch, strokeWidth: strokeWidth,
-            redactionDensity: selectedTool == .watermark ? AnnotationWatermarkMetrics.opacity : redactionDensity,
+            redactionDensity: draftRedactionDensity,
             text: itemText,
-            textLineHeight: selectedTool == .watermark
-                ? AnnotationWatermarkMetrics.normalizedLineHeight(imagePixelHeight: imageSize.height)
-                : textLineHeight,
+            textLineHeight: itemLineHeight,
             fontName: textFontName,
             isBold: textIsBold, isItalic: textIsItalic, isUnderline: textIsUnderline, textAlignment: textAlignment
         )
         interaction = .drawing(startPoint: point)
         statePath = AnnotationToolState.drawing.path(for: selectedTool)
+    }
+
+    /// 新建标注的强度：水印 = 不透明度 30 %，聚光 / 高亮 = 50 %（都是飞书的默认档）；马赛克 / 模糊跟着「密度」滑杆
+    private var draftRedactionDensity: CGFloat {
+        switch selectedTool {
+        case .watermark: AnnotationWatermarkMetrics.opacity
+        case .spotlight, .highlight: AnnotationSpotlightMetrics.defaultOpacity
+        default: redactionDensity
+        }
     }
 
     private func updateDraftItem(from startPoint: CGPoint, to point: CGPoint, within allowedBounds: CGRect, imageFrame: CGRect, lockAspectRatio: Bool) {
@@ -710,7 +729,7 @@ final class EditorModel {
         case .numberedCircle:
             draftItem.rect = AnnotationNumberedCircleMetrics.defaultRect(centeredAt: startPoint, imageSize: imageSize, within: allowedBounds)
         case .tag:
-            draftItem.rect = AnnotationTagMetrics.defaultRect(anchor: startPoint, within: allowedBounds)
+            draftItem.rect = AnnotationTagMetrics.defaultRect(anchor: startPoint, imageSize: imageSize, text: draftItem.text)
             draftItem.points = [startPoint]
         case .watermark:
             break   // 水印铺满整图，点击即成型，不跟随拖拽变化
@@ -1004,7 +1023,7 @@ final class EditorModel {
                 points: [],
                 swatch: selectedSwatch,
                 strokeWidth: strokeWidth,
-                redactionDensity: 0.55
+                redactionDensity: AnnotationRedactionStrength.defaultDensity(for: .blur)
             )
             items.append(item)
             added += 1
@@ -1038,7 +1057,7 @@ final class EditorModel {
                 points: [],
                 swatch: selectedSwatch,
                 strokeWidth: strokeWidth,
-                redactionDensity: 0.7
+                redactionDensity: AnnotationRedactionStrength.defaultDensity(for: .blur)
             )
         }
         items.append(contentsOf: redactions)

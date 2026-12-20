@@ -439,13 +439,14 @@ final class RuneDelegate: NSObject, NSApplicationDelegate {
                     tool: .tag,
                     rect: AnnotationTagMetrics.defaultRect(
                         anchor: anchor,
-                        within: CGRect(x: 0, y: 0, width: 1, height: 1)
+                        imageSize: size,
+                        text: "这里有问题"
                     ),
                     points: [anchor],
                     swatch: .coral,
                     strokeWidth: 2,
                     text: "这里有问题",
-                    textLineHeight: AnnotationTagMetrics.normalizedLineHeight()
+                    textLineHeight: AnnotationTagMetrics.normalizedLineHeight(imagePixelHeight: size.height)
                 )
                 guard let ctx = CGContext(
                     data: nil,
@@ -480,6 +481,26 @@ final class RuneDelegate: NSObject, NSApplicationDelegate {
 
         // 标注渲染对照：按说明文件把几笔标注画到空白画布上写出 PNG。不读屏幕、不开窗口，
         // 走成品烘焙同一条路径（AnnotationDrawing），用来出「改之前 → 改之后」的图和飞书的出图逐像素比。
+        if let specArgument = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--audit-annotation-input=") }) {
+            let specPath = String(specArgument.dropFirst("--audit-annotation-input=".count))
+            Task { @MainActor in
+                @MainActor func report(_ text: String) {
+                    try? text.write(
+                        toFile: "/tmp/rune-annotation-input.txt",
+                        atomically: true,
+                        encoding: .utf8
+                    )
+                    NSApp.terminate(nil)
+                }
+                do {
+                    let result = try AnnotationRenderAudit.runInput(specPath: specPath)
+                    report("PASS: \(result)")
+                } catch {
+                    report("FAIL: \(error.localizedDescription)")
+                }
+            }
+            return
+        }
         if let specArgument = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--audit-annotation-render=") }) {
             let specPath = String(specArgument.dropFirst("--audit-annotation-render=".count))
             Task { @MainActor in
@@ -493,6 +514,27 @@ final class RuneDelegate: NSObject, NSApplicationDelegate {
                 }
                 do {
                     let result = try AnnotationRenderAudit.run(specPath: specPath)
+                    report("PASS: \(result)")
+                } catch {
+                    report("FAIL: \(error.localizedDescription)")
+                }
+            }
+            return
+        }
+        // 编辑器对照：同一批标注交给编辑器里真正用的 SwiftUI 视图离屏画出来。同样不读屏幕、不开窗口。
+        if let specArgument = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--audit-annotation-editor=") }) {
+            let specPath = String(specArgument.dropFirst("--audit-annotation-editor=".count))
+            Task { @MainActor in
+                @MainActor func report(_ text: String) {
+                    try? text.write(
+                        toFile: "/tmp/rune-annotation-editor.txt",
+                        atomically: true,
+                        encoding: .utf8
+                    )
+                    NSApp.terminate(nil)
+                }
+                do {
+                    let result = try AnnotationRenderAudit.runEditor(specPath: specPath)
                     report("PASS: \(result)")
                 } catch {
                     report("FAIL: \(error.localizedDescription)")

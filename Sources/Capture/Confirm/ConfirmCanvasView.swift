@@ -238,12 +238,13 @@ final class ConfirmCanvasView: NSView {
     private var contentAnalysisTask: Task<Void, Never>?
     private(set) var contentAnalysisState: CaptureContentAnalysisState = .analyzing
 
+    /// `controller` 为 nil 只用于 DEBUG 审计（`--audit-annotation-input`：离屏画布喂合成的鼠标事件）。
     init(
         image: CGImage,
         backgroundImage: CGImage?,
         capturedRegion: CGRect?,
         screen: NSScreen,
-        controller: CaptureConfirmController
+        controller: CaptureConfirmController?
     ) {
         self.image = image
         self.backgroundImage = backgroundImage
@@ -416,19 +417,13 @@ final class ConfirmCanvasView: NSView {
         // 注意锚点必须是 imageDrawRect（与 normalizedPoint/viewRect 同一坐标系）——
         // 选区框（effectiveCropRect）只决定最终裁剪输出，不能参与编辑坐标，
         // 否则选区一挪/一缩，画出的框就会偏移到别处。
-        // 马赛克草稿特殊处理：AnnotationDrawing 的 blur 需要画布快照（此处没有），
-        // 拖拽阶段由本视图直接画棋盘格预览（选中即见"这是打码"），保存烘焙才是真马赛克
+        // 马赛克 / 模糊不经过 AnnotationDrawing（屏幕窗口的 CGContext 出不了可靠的画布快照）：
+        // 拖拽草稿和已画好的都从原图裁出来直接处理（drawRedactionPreviews），拖着就看到效果，和飞书一样
         var items = annotations.filter { $0.id != editingItemID }
-        if let draft {
-            if draft.tool.isRedactionTool, draft.rect.width > 0.003, draft.rect.height > 0.003 {
-                drawCheckerboardPreview(in: viewRect(for: draft.rect), ctx: ctx)
-            } else {
-                items.append(draft)
-            }
-        }
+        if let draft { items.append(draft) }
         guard !items.isEmpty else { return }
 
-        // 屏幕窗口的 CGContext 不能稳定生成快照，AnnotationDrawing 的打码预览会因此为空。
+        // 屏幕窗口的 CGContext 不能稳定生成快照，AnnotationDrawing 里的打码在这个窗口里不出图。
         // 确认台直接从原图裁出并处理打码区域；保存时仍走统一的烘焙渲染。
         drawRedactionPreviews(items)
 
@@ -557,22 +552,27 @@ final class ConfirmCanvasView: NSView {
     }
 
     private func drawRedactionPreviews(_ items: [AnnotationItem]) {
-        let scale = imageDrawRect.width / max(CGFloat(image.width), 1)
+        // 预览按原图分辨率算（和保存出图是同一个算法），显示时只是缩放
         for item in items where item.tool.isRedactionTool {
             guard let preview = RedactionImageProcessor.previewImageFromCGImage(
                 source: image,
                 tool: item.tool,
                 density: item.redactionDensity,
                 normalizedBounds: item.bounds,
-                viewScale: scale
+                pixelsPerPoint: strokePixelsPerPoint
             ) else { continue }
+            // 预览图只覆盖「选区 ∩ 图片」那一块（拖出图片边界的部分不处理，和存出来的图一样），
+            // 所以要画在这块重叠区域上。画到整个选区上的话，马赛克拖出左边界 10 像素，看到的就是向左错位、
+            // 还被拉宽了 10 像素的格子，和存出来的对不上。
+            let target = viewRect(for: item.bounds).intersection(imageDrawRect)
+            guard target.width > 0, target.height > 0 else { continue }
             preview.draw(
-                in: viewRect(for: item.bounds),
+                in: target,
                 from: .zero,
                 operation: .sourceOver,
                 fraction: 1,
                 respectFlipped: true,
-                hints: [.interpolation: item.tool == .pixelate ? NSImageInterpolation.none : .medium]
+                hints: [.interpolation: NSImageInterpolation.medium]
             )
         }
     }
@@ -823,35 +823,19 @@ final class ConfirmCanvasView: NSView {
         )
     }
 
-    /// 棋盘格预览：马赛克拖拽时所见即所得（黑白格 = 打码的直觉符号）。
-    private func drawCheckerboardPreview(in rect: CGRect, ctx: CGContext) {
-        let cell: CGFloat = 9
-        ctx.saveGState()
-        ctx.clip(to: rect)
-        ctx.setFillColor(NSColor.black.withAlphaComponent(0.55).cgColor)
-        var row = 0
-        var y = rect.minY - cell
-        while y < rect.maxY {
-            var col = 0
-            var x = rect.minX - cell
-            while x < rect.maxX {
-                if (row + col) % 2 == 0 {
-                    ctx.fill(
-                        CGRect(x: x, y: y, width: cell, height: cell).intersection(rect)
-                    )
-                }
-                x += cell
-                col += 1
-            }
-            y += cell
-            row += 1
-        }
-        ctx.restoreGState()
-        // 边框提示范围
-        NSColor.black.withAlphaComponent(0.5).setStroke()
-        let path = NSBezierPath(rect: rect)
-        path.lineWidth = 1
-        path.stroke()
+    /// 落笔用的点（飞书做法）：鼠标位置先换到图上的像素，向下取整到整像素，再换回归一化坐标。
+    /// 飞书每个工具都这样落笔——鼠标停在 y=100.5 画的横线，墨迹正好占第 99、100 两行（中心在 100.0）；
+    /// 所以同一个动作每次画出一样的线，不会因为半个像素的抖动忽粗忽细。
+    private func drawingPoint(_ loc: CGPoint) -> CGPoint {
+        let r = imageDrawRect
+        let pixelWidth = CGFloat(image.width), pixelHeight = CGFloat(image.height)
+        guard r.width > 0, r.height > 0, pixelWidth > 0, pixelHeight > 0 else { return normalizedPoint(loc) }
+        let px = floor((loc.x - r.minX) * pixelWidth / r.width)
+        let py = floor((r.maxY - loc.y) * pixelHeight / r.height)
+        return CGPoint(
+            x: min(max(px / pixelWidth, 0), 1),
+            y: min(max(py / pixelHeight, 0), 1)
+        )
     }
 
     // MARK: - 单标注交互（capcap 式：任何工具下点中标注先拖动；选中后
@@ -887,11 +871,121 @@ final class ConfirmCanvasView: NSView {
         return CGPoint(x: r.minX + p.x * r.width, y: r.maxY - p.y * r.height)
     }
 
+    /// 点中已有标注的判定（飞书做法）。距离都是在 1 倍屏上逐个位置按出来、再从存图量出来的，单位是屏幕上的点：
+    /// - 直线、画笔：离线条 3.5 以内；
+    /// - 箭头：杆只认中线两侧 2.75（粗箭头压在墨迹上也不算）；箭头尖是往里缩了一圈的小三角；
+    /// - 方框：离四条边 12.5 以内，框里框外都算，离边更远的框内空白不算；
+    /// - 椭圆：离曲线 3.5 以内，内部空白不算；
+    /// - 其它工具：整个范围向外放 8 点；高亮 / 聚光例外，只认框内（飞书实测：框外 7 点处起笔是另画一个）。
+    private enum GrabDistance {
+        static let stroke: CGFloat = 3.5
+        static let arrowAxis: CGFloat = 2.75
+        /// 箭头尖两条斜边往里缩多少
+        static let arrowHeadInset: CGFloat = 2.8
+        /// 箭头尖后沿往前挪多少（后沿附近那一竖条不算）
+        static let arrowHeadBackInset: CGFloat = 3.2
+        static let rectangleEdge: CGFloat = 12.5
+        static let area: CGFloat = 8
+    }
+
     private func annotationHit(at loc: CGPoint) -> AnnotationItem? {
-        let n = normalizedPoint(loc)
-        return annotations.last { item in
-            item.bounds.insetBy(dx: -0.008, dy: -0.008).contains(n)
+        if selectedTool == .select {
+            // 选择工具是 Rune 自己的（飞书没有）：点在标注范围内任何地方都算点中，方便先选中再改。
+            let n = normalizedPoint(loc)
+            return annotations.last { item in
+                item.bounds.insetBy(dx: -0.008, dy: -0.008).contains(n)
+            }
         }
+        return annotations.last { isAnnotation($0, hitAt: loc) }
+    }
+
+    private func isAnnotation(_ item: AnnotationItem, hitAt p: CGPoint) -> Bool {
+        switch item.tool {
+        case .line, .freehand:
+            let points = item.points.map { viewPoint(fromNormalized: $0) }
+            guard points.count >= 2 else { return false }
+            return zip(points, points.dropFirst()).contains {
+                Self.distance(p, toSegment: $0, $1) <= GrabDistance.stroke
+            }
+
+        case .arrow:
+            return arrowHit(item, at: p)
+
+        case .rectangle:
+            return Self.distance(p, toOutlineOf: viewRect(for: item.bounds)) <= GrabDistance.rectangleEdge
+
+        case .ellipse:
+            return Self.distance(p, toEllipseIn: viewRect(for: item.bounds)) <= GrabDistance.stroke
+
+        case .filledRectangle, .pixelate, .blur, .numberedCircle, .text, .watermark, .tag:
+            let area = viewRect(for: item.bounds).insetBy(dx: -GrabDistance.area, dy: -GrabDistance.area)
+            return area.contains(p)
+
+        case .highlight, .spotlight:
+            // 飞书实测（fs-c-hlCap）：在已有胶囊外面 7 点处起笔，飞书是另画一个新胶囊、不挪动旧的。
+            // 所以高亮 / 聚光只认框内（框边算），框外哪怕 1 点也是新画一个
+            return viewRect(for: item.bounds).contains(p)
+
+        case .select:
+            return false
+        }
+    }
+
+    /// 箭头：中线两侧 `arrowAxis` 的整条杆，加上往里缩过的箭头尖。
+    private func arrowHit(_ item: AnnotationItem, at p: CGPoint) -> Bool {
+        guard let first = item.points.first, let last = item.points.last,
+              item.strokeWidth > 0 else { return false }
+        let start = viewPoint(fromNormalized: first)
+        let end = viewPoint(fromNormalized: last)
+        let deltaX = end.x - start.x, deltaY = end.y - start.y
+        let length = hypot(deltaX, deltaY)
+        guard length > 0.5 else { return false }
+        let axisX = deltaX / length, axisY = deltaY / length
+        // 轴向 = 沿箭头方向（终点处为 0，往尖端为正）；横向 = 离中线的距离
+        let along = (p.x - end.x) * axisX + (p.y - end.y) * axisY
+        let side = abs((p.x - end.x) * -axisY + (p.y - end.y) * axisX)
+        let scale = min(1, length / AnnotationArrowMetrics.fullSizeLength)
+        let tip = AnnotationArrowMetrics.tipOvershoot * scale
+        if along >= -length, along <= tip, side <= GrabDistance.arrowAxis {
+            return true
+        }
+        let headWidth = AnnotationArrowMetrics.headWidth(lineWidth: item.strokeWidth) * scale
+        let backEdge = tip - headWidth
+        guard along >= backEdge + GrabDistance.arrowHeadBackInset * scale else { return false }
+        let edgeHalfWidth = AnnotationArrowMetrics.edgeHalfWidthAtTip * scale
+        let shoulder = tip + 2 * edgeHalfWidth - headWidth
+        let fullHalfWidth = headWidth / 2
+        let halfWidth = along <= shoulder
+            ? fullHalfWidth
+            : edgeHalfWidth + (fullHalfWidth - edgeHalfWidth) * (tip - along) / (tip - shoulder)
+        return side <= halfWidth - GrabDistance.arrowHeadInset * scale
+    }
+
+    private static func distance(_ p: CGPoint, toSegment a: CGPoint, _ b: CGPoint) -> CGFloat {
+        let dx = b.x - a.x, dy = b.y - a.y
+        let lengthSquared = dx * dx + dy * dy
+        guard lengthSquared > 0 else { return hypot(p.x - a.x, p.y - a.y) }
+        let t = min(max(((p.x - a.x) * dx + (p.y - a.y) * dy) / lengthSquared, 0), 1)
+        return hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
+    }
+
+    /// 点到方框边线的距离：框外量到最近的角或边，框内量到最近的边。
+    private static func distance(_ p: CGPoint, toOutlineOf r: CGRect) -> CGFloat {
+        let outsideX = max(r.minX - p.x, p.x - r.maxX, 0)
+        let outsideY = max(r.minY - p.y, p.y - r.maxY, 0)
+        if outsideX > 0 || outsideY > 0 { return hypot(outsideX, outsideY) }
+        return min(p.x - r.minX, r.maxX - p.x, p.y - r.minY, r.maxY - p.y)
+    }
+
+    /// 点到椭圆曲线的距离：沿这一点到圆心的方向折算（不太扁的椭圆都够准）。
+    private static func distance(_ p: CGPoint, toEllipseIn r: CGRect) -> CGFloat {
+        guard r.width > 0, r.height > 0 else { return .greatestFiniteMagnitude }
+        let radiusX = r.width / 2, radiusY = r.height / 2
+        let ux = (p.x - r.midX) / radiusX, uy = (p.y - r.midY) / radiusY
+        let norm = hypot(ux, uy)
+        guard norm > 0 else { return min(radiusX, radiusY) }
+        let radius = radiusX * radiusY * norm / hypot(radiusY * ux, radiusX * uy)
+        return abs(norm - 1) * radius
     }
 
     /// 标注的句柄锚点（视图坐标）：矩形类 8 向 + 箭头/直线首尾端点。
@@ -917,8 +1011,11 @@ final class ConfirmCanvasView: NSView {
         return anchors.map { (.rectAnchor($0.0), $0.1) }
     }
 
+    /// 句柄的抓取范围（飞书实测）：挨着上一个箭头尾巴 8 点处起笔，13 个箭头全都画了出来，
+    /// 所以画图工具下只认看得见的句柄（半径 5 的端点圆、7 点见方的方块）再外扩 1 点；
+    /// 选择工具是 Rune 自己的、不会画东西，放宽到 9 点方便抓。
     private func annotationHandle(at loc: CGPoint, item: AnnotationItem) -> AnnotationHandle? {
-        let tolerance: CGFloat = 9
+        let tolerance: CGFloat = selectedTool == .select ? 9 : 6
         for anchor in annotationHandleAnchors(item)
         where hypot(anchor.point.x - loc.x, anchor.point.y - loc.y) <= tolerance {
             return anchor.handle
@@ -1051,9 +1148,53 @@ final class ConfirmCanvasView: NSView {
     private func reEditTextAnnotation(_ item: AnnotationItem) {
         pushUndo()
         selectedID = item.id
-        beginTextEditing(
-            item: item,
-            at: viewPoint(fromNormalized: CGPoint(x: item.rect.minX, y: item.rect.minY))
+        beginTextEditing(item: item, at: textEditingAnchor(for: item))
+    }
+
+    /// 就地输入框的基准点（视图坐标，Y-up）：文字 = 行的左上角；标签 = 气泡里文字那一行的左上角
+    /// （起笔点往上走一个上升高度；标签的字在气泡里是竖直居中的，输入框跟着字走）。
+    private func textEditingAnchor(for item: AnnotationItem) -> CGPoint {
+        if item.tool == .tag, let layout = tagPixelLayout(item) {
+            let ascender = layout.font.ascender
+            return viewPoint(fromNormalized: CGPoint(
+                x: layout.textOrigin.x / CGFloat(image.width),
+                y: (layout.textOrigin.y - ascender) / CGFloat(image.height)
+            ))
+        }
+        return viewPoint(fromNormalized: CGPoint(x: item.rect.minX, y: item.rect.minY))
+    }
+
+    /// 标签的几何（图片像素，Y-down）：位置只由锚点、文字和字号决定。
+    private func tagPixelLayout(_ item: AnnotationItem) -> AnnotationTagMetrics.Layout? {
+        guard let anchor = item.points.first, image.width > 0, image.height > 0 else { return nil }
+        return AnnotationTagMetrics.layout(
+            anchor: CGPoint(x: anchor.x * CGFloat(image.width), y: anchor.y * CGFloat(image.height)),
+            text: item.text,
+            fontSize: AnnotationTextMetrics.renderedFontSize(
+                lineHeight: item.textLineHeight,
+                imagePixelHeight: CGFloat(image.height)
+            ),
+            pixelsPerPoint: item.annotationPixelsPerPoint
+        )
+    }
+
+    /// 飞书实测的文字落点（视图坐标，Y-up）。click 是取整到整像素的点击点（归一化坐标）：
+    /// 第一个字的起笔在它右边 12 点，基线在它下方 round(1.0625 × 名义字号像素 − 10) 点，
+    /// 行的顶边 = 基线 − 取整后的字体上升高度（苹果把基线画在「顶边 + 上升高度四舍五入」处）。
+    private func feishuTextOrigin(forClick click: CGPoint) -> CGPoint {
+        let ppp = strokePixelsPerPoint
+        let width = CGFloat(image.width)
+        let height = CGFloat(image.height)
+        let fontPixels = AnnotationTextMetrics.feishuDefaultFontPixelSize(pixelsPerPoint: ppp)
+        let penX = click.x * width + AnnotationTextMetrics.feishuPenOffsetXPoints * ppp
+        let baseline = click.y * height
+            + AnnotationTextMetrics.feishuBaselineOffsetPoints(fontSizePoints: AnnotationTextMetrics.feishuDefaultFontSizePoints) * ppp
+        let top = baseline - AnnotationTextMetrics.layoutAscent(
+            of: AnnotationTextMetrics.feishuTextFont(nominalPixels: fontPixels, pixelsPerPoint: ppp)
+        )
+        return CGPoint(
+            x: imageDrawRect.minX + penX / width * imageDrawRect.width,
+            y: imageDrawRect.maxY - top / height * imageDrawRect.height
         )
     }
 
@@ -1182,7 +1323,8 @@ final class ConfirmCanvasView: NSView {
             return
         }
 
-        let n = normalizedPoint(loc)
+        // 飞书做法：落笔点取整到整像素（下面移动标注、放编号、起笔画图都用它）
+        let n = drawingPoint(loc)
 
         // capcap 规则：句柄优先于整体拖动——选中标注的角/边句柄必须比
         // "点中标注=移动"先判定，否则拖角永远变成移动，无法改大小。
@@ -1267,7 +1409,6 @@ final class ConfirmCanvasView: NSView {
         // 水印（飞书同款）：点击整图铺一层斜排文字，双击可改文字
         if selectedTool == .watermark {
             pushUndo()
-            let lineHeight = AnnotationWatermarkMetrics.normalizedLineHeight(imagePixelHeight: CGFloat(image.height))
             let item = AnnotationItem(
                 tool: .watermark,
                 rect: CGRect(x: 0, y: 0, width: 1, height: 1),
@@ -1276,7 +1417,11 @@ final class ConfirmCanvasView: NSView {
                 strokeWidth: strokeWidth,
                 redactionDensity: AnnotationWatermarkMetrics.opacity,
                 text: AnnotationWatermarkMetrics.defaultText(),
-                textLineHeight: lineHeight
+                textLineHeight: AnnotationWatermarkMetrics.normalizedLineHeight(
+                    imagePixelHeight: CGFloat(image.height),
+                    pixelsPerPoint: strokePixelsPerPoint
+                ),
+                strokePixelsPerPoint: strokePixelsPerPoint
             )
             annotations.append(item)
             selectedID = item.id
@@ -1288,19 +1433,28 @@ final class ConfirmCanvasView: NSView {
         if selectedTool == .tag {
             Self.toolLogger.notice("TAG branch hit tool=\(self.selectedTool.rawValue, privacy: .public) at=\(loc.x, privacy: .public),\(loc.y, privacy: .public)")
             pushUndo()
-            let n = normalizedPoint(loc)
             let item = AnnotationItem(
                 tool: .tag,
-                rect: AnnotationTagMetrics.defaultRect(anchor: n, within: CGRect(x: 0, y: 0, width: 1, height: 1)),
+                rect: AnnotationTagMetrics.defaultRect(
+                    anchor: n,
+                    imageSize: CGSize(width: image.width, height: image.height),
+                    text: "",
+                    pixelsPerPoint: strokePixelsPerPoint
+                ),
                 points: [n],
                 swatch: selectedSwatch,
                 strokeWidth: strokeWidth,
                 text: "",
-                textLineHeight: AnnotationTagMetrics.normalizedLineHeight()
+                textLineHeight: AnnotationTagMetrics.normalizedLineHeight(
+                    imagePixelHeight: CGFloat(image.height),
+                    pixelsPerPoint: strokePixelsPerPoint
+                ),
+                strokePixelsPerPoint: strokePixelsPerPoint
             )
             annotations.append(item)
             selectedID = item.id
-            beginTextEditing(item: item, at: loc)
+            // 输入框落在气泡里的文字位置上
+            beginTextEditing(item: item, at: textEditingAnchor(for: item))
             needsDisplay = true
             return
         }
@@ -1346,7 +1500,7 @@ final class ConfirmCanvasView: NSView {
             return
         }
 
-        let n = normalizedPoint(loc)
+        let n = drawingPoint(loc)
 
         // 移动标注（capcap 通用规则：任何工具下点中的标注都可拖动；
         // 首次实际移动才入撤销栈，纯点击不留空撤销记录）
@@ -1398,12 +1552,25 @@ final class ConfirmCanvasView: NSView {
         guard selectedTool != .select, selectedTool != .text,
               let start = dragStart else { return }
         let loc = convert(event.locationInWindow, from: nil)
-        let n = normalizedPoint(loc)
+        let n = drawingPoint(loc)
 
-        // 太小的丢弃（误触）——用草稿自身的矩形（含 Shift 约束后的尺寸）
+        // 太小的笔画丢掉（飞书）：按下和松开落在同一个像素 = 没拖，什么都不画。
+        // 直线、箭头拖开 1 个像素就画（横线、竖线也是线，以前「高度为 0」会把它们整条扔掉）；
+        // 方框、椭圆要横竖都拖开至少 1 个像素；画笔要至少落到过两个不同的点。
         let rect = draft?.rect ?? rectFrom(start, n)
-        if rect.width < 0.008 || rect.height < 0.008 {
+        let pixelWidth = CGFloat(image.width), pixelHeight = CGFloat(image.height)
+        let tooSmall: Bool
+        switch selectedTool {
+        case .line, .arrow:
+            tooSmall = rect.width * pixelWidth < 1 && rect.height * pixelHeight < 1
+        case .freehand:
+            tooSmall = (draft?.points.count ?? 0) < 2
+        default:
+            tooSmall = rect.width * pixelWidth < 1 || rect.height * pixelHeight < 1
+        }
+        if tooSmall {
             draft = nil
+            dragStart = nil
             needsDisplay = true
             return
         }
@@ -1535,14 +1702,16 @@ final class ConfirmCanvasView: NSView {
     }
 
     private func beginTextPlacement(at viewPoint: CGPoint) {
-        let finalPixelWidth = CGFloat(image.width) * effectiveCropRect.width / max(imageDrawRect.width, 1)
-        let fontPixels = AnnotationTextMetrics.defaultCaptureFontSize(imagePixelWidth: finalPixelWidth)
+        // 飞书同款：字号固定 12 点（1 倍屏 16 像素），图片多大都不变
+        let ppp = strokePixelsPerPoint
+        let fontPixels = AnnotationTextMetrics.feishuDefaultFontPixelSize(pixelsPerPoint: ppp)
         let lineHeight = AnnotationTextMetrics.normalizedLineHeight(
             fontPixelSize: fontPixels,
             imagePixelHeight: CGFloat(image.height)
         )
-        // 落字点由原始点击决定。输入框可以在屏幕内避让，但不能反过来改动成品坐标。
-        let n = normalizedPoint(viewPoint)
+        // 落字点由原始点击决定（点击点先取整到整像素，再按飞书的偏移算）。输入框可以在屏幕内避让，但不能反过来改动成品坐标。
+        let origin = feishuTextOrigin(forClick: drawingPoint(viewPoint))
+        let n = normalizedPoint(origin)
         pushUndo()
         let item = AnnotationItem(
             tool: .text,
@@ -1551,11 +1720,12 @@ final class ConfirmCanvasView: NSView {
             swatch: selectedSwatch,
             strokeWidth: strokeWidth,
             text: "",
-            textLineHeight: lineHeight
+            textLineHeight: lineHeight,
+            strokePixelsPerPoint: ppp
         )
         annotations.append(item)
         selectedID = item.id
-        beginTextEditing(item: item, at: viewPoint)
+        beginTextEditing(item: item, at: origin)
         needsDisplay = true
     }
 
@@ -1584,7 +1754,9 @@ final class ConfirmCanvasView: NSView {
             lineHeight: item.textLineHeight,
             imageFrameHeight: imageDrawRect.height
         )
-        let font = item.resolvedFont(size: fontSize)
+        // 和成品同一个字体：按「点」取光学字号（英文在 16 / 24 / 36 档小 2 %），编辑时看到的宽度和存出来的一致
+        let zoom = image.height > 0 ? imageDrawRect.height / CGFloat(image.height) : 1
+        let font = item.resolvedFont(size: fontSize, pixelsPerPoint: item.annotationPixelsPerPoint * zoom)
         let minimumHeight = textEditorMinimumHeight(fontSize: fontSize, in: availableRect)
         let idealWidth = min(max(280, maximumWidth * 0.3), min(720, maximumWidth))
         let rightSpace = availableRect.maxX - (viewPoint.x - 9)
@@ -1677,14 +1849,25 @@ final class ConfirmCanvasView: NSView {
             } else {
                 let text = rawText.trimmingCharacters(in: .newlines)
                 let imageRect = imageDrawRect
-                let outputSize = measuredOutputTextSize(text, item: annotations[idx], input: textView, anchorX: textOriginX)
                 annotations[idx].text = text
-                annotations[idx].rect = CGRect(
-                    x: min(max((textOriginX - imageRect.minX) / max(imageRect.width, 1), 0), 1),
-                    y: min(max((imageRect.maxY - textTopY) / max(imageRect.height, 1), 0), 1),
-                    width: min(outputSize.width / CGFloat(image.width), 1),
-                    height: outputSize.height / CGFloat(image.height)
-                )
+                if annotations[idx].tool == .tag, let layout = tagPixelLayout(annotations[idx]) {
+                    // 标签（飞书同款）的位置只由锚点和文字决定：外框 = 圆点 + 小尾巴 + 气泡
+                    let tagBounds = layout.bounds
+                    annotations[idx].rect = CGRect(
+                        x: tagBounds.minX / CGFloat(image.width),
+                        y: tagBounds.minY / CGFloat(image.height),
+                        width: tagBounds.width / CGFloat(image.width),
+                        height: tagBounds.height / CGFloat(image.height)
+                    )
+                } else {
+                    let outputSize = measuredOutputTextSize(text, item: annotations[idx], input: textView, anchorX: textOriginX)
+                    annotations[idx].rect = CGRect(
+                        x: min(max((textOriginX - imageRect.minX) / max(imageRect.width, 1), 0), 1),
+                        y: min(max((imageRect.maxY - textTopY) / max(imageRect.height, 1), 0), 1),
+                        width: min(outputSize.width / CGFloat(image.width), 1),
+                        height: outputSize.height / CGFloat(image.height)
+                    )
+                }
                 selectedID = id
             }
         }
@@ -1726,7 +1909,7 @@ final class ConfirmCanvasView: NSView {
             lineHeight: item.textLineHeight,
             imagePixelHeight: CGFloat(image.height)
         )
-        let font = item.resolvedFont(size: fontPixels)
+        let font = item.resolvedFont(size: fontPixels, pixelsPerPoint: item.annotationPixelsPerPoint)
         let inputFontSize = max(textView.font?.pointSize ?? fontPixels, 1)
         let scale = fontPixels / inputFontSize
         let inputWidth = measuredEditingTextSize(textView).width
@@ -1744,10 +1927,10 @@ final class ConfirmCanvasView: NSView {
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = item.textAlignment
         paragraph.lineBreakMode = .byWordWrapping
-        let attributed = NSAttributedString(string: text, attributes: [
-            .font: font,
+        // 飞书同款：中文用苹方、字号 = 名义字号的像素数向下取整（和成品里同一个排法），这样量出来的换行高度才和成品一致
+        let attributed = AnnotationTextMetrics.feishuText(text, font: font, bold: item.isBold, attributes: [
             .paragraphStyle: paragraph
-        ])
+        ], chineseSize: fontPixels).attributed
         let measured = attributed.boundingRect(
             with: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading]
@@ -1813,13 +1996,11 @@ final class ConfirmCanvasView: NSView {
         case .arrow:
             item = AnnotationItem(tool: .arrow, rect: rect, points: [n, n], swatch: selectedSwatch, strokeWidth: strokeWidth, strokePixelsPerPoint: strokePixelsPerPoint)
         case .freehand:
-            item = AnnotationItem(tool: .freehand, rect: rect, points: [n], swatch: selectedSwatch, strokeWidth: strokeWidth, strokePixelsPerPoint: strokePixelsPerPoint)
-        case .blur:
-            item = AnnotationItem(tool: .blur, rect: rect, points: [], swatch: selectedSwatch, strokeWidth: strokeWidth, redactionDensity: 0.6)
-        case .pixelate:
-            item = AnnotationItem(tool: .pixelate, rect: rect, points: [], swatch: selectedSwatch, strokeWidth: strokeWidth, redactionDensity: 0.55)
-        case .spotlight:
-            item = AnnotationItem(tool: .spotlight, rect: rect, points: [], swatch: selectedSwatch, strokeWidth: strokeWidth)
+            // 飞书做法：按下那一个点不画，墨迹从第一个拖动事件开始；按住不动就松开 = 什么都不画。
+            item = AnnotationItem(tool: .freehand, rect: rect, points: [], swatch: selectedSwatch, strokeWidth: strokeWidth, strokePixelsPerPoint: strokePixelsPerPoint)
+        case .blur, .pixelate, .spotlight:
+            // 强度用飞书的默认档：马赛克 / 模糊 / 聚光都是 50 %，之后记住上次用过的值（AnnotationRedactionStrength.defaultDensity）
+            item = AnnotationItem(tool: selectedTool, rect: rect, points: [], swatch: selectedSwatch, strokeWidth: strokeWidth, strokePixelsPerPoint: strokePixelsPerPoint)
         case .numberedCircle:
             item = AnnotationItem(tool: .numberedCircle, rect: rect, points: [], swatch: selectedSwatch, strokeWidth: strokeWidth, text: "\(nextCircleNumber)")
         default:
@@ -1838,7 +2019,8 @@ final class ConfirmCanvasView: NSView {
             d.points = [dragStart ?? target, target]
             d.rect = rectFrom(dragStart ?? target, target)
         case .freehand:
-            // 画笔跟随拖动持续追加轨迹点
+            // 画笔跟随拖动持续追加轨迹点；落在同一个像素里的重复点不记（取整后的点连成折线）
+            if let last = d.points.last, last.x == n.x, last.y == n.y { break }
             d.points.append(n)
             d.rect = d.rect.union(CGRect(x: n.x, y: n.y, width: 0, height: 0))
         default:
@@ -1849,7 +2031,9 @@ final class ConfirmCanvasView: NSView {
 
     /// Shift 约束（归一化坐标，需先换算到视图点空间再还原）：
     /// - 矩形类（方框/圆形/打码/聚光/编号）→ 正方形 / 正圆
-    /// - 直线 / 箭头 → 吸附到水平 / 垂直 / 45°
+    /// - 直线 / 箭头 → 飞书做法：短边不到长边的 tan22.5°（≈0.414）时贴成水平 / 垂直线（只留长边）；
+    ///   否则贴成 45° 斜线，横竖都取短边的长度（箭头不会因为按了 Shift 变长）。
+    ///   实测：(400,130)→(500,125) 得到 (500,130)；(60,60)→(200,150) 得到 (150,150)。
     private func shiftConstrainedPoint(_ n: CGPoint, for tool: AnnotationTool) -> CGPoint {
         guard let start = dragStart else { return n }
         let r = imageDrawRect
@@ -1864,13 +2048,23 @@ final class ConfirmCanvasView: NSView {
             let dy = (dyView >= 0 ? side : -side) / r.height
             return CGPoint(x: start.x + dx, y: start.y + dy)
         case .line, .arrow:
-            let length = hypot(dxView, dyView)
-            guard length > 0.5 else { return n }
-            let angle = atan2(dyView, dxView)
-            let snapped = (angle / (CGFloat.pi / 4)).rounded() * (CGFloat.pi / 4)
+            let long = max(abs(dxView), abs(dyView))
+            let short = min(abs(dxView), abs(dyView))
+            guard long > 0 else { return n }
+            let dx: CGFloat, dy: CGFloat
+            if short / long >= tan(CGFloat.pi / 8) {
+                dx = short
+                dy = short
+            } else if abs(dxView) >= abs(dyView) {
+                dx = long
+                dy = 0
+            } else {
+                dx = 0
+                dy = long
+            }
             return CGPoint(
-                x: start.x + cos(snapped) * length / r.width,
-                y: start.y + sin(snapped) * length / r.height
+                x: start.x + (dxView >= 0 ? dx : -dx) / r.width,
+                y: start.y + (dyView >= 0 ? dy : -dy) / r.height
             )
         default:
             return n
@@ -1945,7 +2139,7 @@ final class ConfirmCanvasView: NSView {
                 points: [],
                 swatch: selectedSwatch,
                 strokeWidth: strokeWidth,
-                redactionDensity: 0.55
+                strokePixelsPerPoint: strokePixelsPerPoint
             ))
         }
         guard !additions.isEmpty else { return 0 }
