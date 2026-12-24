@@ -277,6 +277,14 @@ final class CaptureOrchestrator {
         }
     }
 
+    #if DEBUG
+    /// 审计用：同步等屏幕清单和采集管线焐热（模拟"应用常驻后台"再唤起截图）。
+    func warmEngineForAudit() async {
+        guard CGPreflightScreenCaptureAccess() else { return }
+        try? await sckEngine.prewarm()
+    }
+    #endif
+
     /// 供启动时调用：把引擎焐热，首次截图也快。
     /// 并启动常驻保温：每 25 秒后台续一次热（缓存 TTL 30s），
     /// 消灭"启动 30 秒后第一次截图回到冷启动慢 1-2.5s"的问题。
@@ -563,10 +571,19 @@ final class CaptureOrchestrator {
             selection = picked
         }
 
-        // 2. SCK 截取该区域为 CGImage
+        // 2. 取该区域的画面：优先用选区阶段那张定格帧（用户框的就是它，
+        //    开着的菜单、悬停浮窗只有它还在），没有可信定格帧才现抓。
         let frame: CapturedFrame
         do {
-            frame = try await sckEngine.capture(.region(selection.pointsRect))
+            if let frozen = selection.frozenFrame,
+               let cropped = Self.cropDisplayFrame(
+                Self.displayFrame(from: frozen, displayID: selection.displayID),
+                selection: selection
+               ) {
+                frame = cropped
+            } else {
+                frame = try await sckEngine.capture(.region(selection.pointsRect))
+            }
         } catch {
             print("OCR 截图失败: \(error.localizedDescription)")
             showCaptureError("文字识别失败", detail: "选区没有捕获成功，请重试")

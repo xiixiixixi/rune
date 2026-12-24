@@ -2126,6 +2126,13 @@ final class ScrollCaptureController {
     private func activateTargetApplication() {
         guard let targetProcessID,
               let application = NSRunningApplication(processIdentifier: targetProcessID) else { return }
+        // 目标应用本来就在前台（选区和确认台全程没抢前台）就什么都不做：
+        // 重新激活会把它所有窗口重排一遍，顺带收掉用户开着的菜单、浮窗，
+        // 长图就滚不到它们。只有 Rune 自己占着前台时才需要把目标请回来。
+        // "在不在前台"以系统认的前台进程为准：选区浮层是不激活应用的面板，
+        // 面板拿着键盘焦点时 Rune 自己也读作 active，光看 isActive 会误判。
+        let isFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == targetProcessID
+        guard !isFrontmost, !application.isActive else { return }
         application.activate(options: [.activateAllWindows])
     }
 

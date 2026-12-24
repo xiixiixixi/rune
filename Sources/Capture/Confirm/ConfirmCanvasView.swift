@@ -1746,6 +1746,7 @@ final class ConfirmCanvasView: NSView {
     /// 在点击位置弹出多行输入框。回车换行，⌘↩ 或切换工具完成；留空则放弃放置。
     private func beginTextEditing(item: AnnotationItem, at viewPoint: CGPoint) {
         endTextEditing(commit: true)
+        activateForEditing()
 
         // 长图在确认台可能仅有几十点宽，输入浮层可放在图外的冻结背景上。
         let availableRect = bounds.insetBy(dx: 12, dy: 12)
@@ -2317,6 +2318,7 @@ final class ConfirmCanvasView: NSView {
     /// 供工具栏「复制」按钮拖出：把成品包成拖拽项。
     /// 拖动 = 直接拖进别的应用，单击 = 仅复制到剪贴板，两者互不干扰。
     func dragItemProvider() -> NSItemProvider {
+        activateForEditing()
         guard let rendered = renderedImage() else { return NSItemProvider() }
         return ImageDragSource.itemProvider(
             for: rendered,
@@ -2354,7 +2356,19 @@ final class ConfirmCanvasView: NSView {
                 size: NSSize(width: rendered.width, height: rendered.height)
             )
         )
+        // 拖拽会话要落到别的应用里：从后台应用起拖，系统不一定会接。
+        activateForEditing()
         beginDraggingSession(with: [item], event: event, source: self)
+    }
+
+    /// 确认台默认不抢前台（见 CaptureConfirmController.showWindows），好让用户
+    /// 开着的菜单、浮窗留到点「长图」那一刻。只有打字（要走系统输入法）
+    /// 和把图拖去别的应用这两件事确实需要前台身份，开始做的那一刻再激活。
+    private func activateForEditing() {
+        // 不拿 NSApp.isActive 当"已经在前台"的依据：画布是不激活应用的面板，
+        // 面板拿着键盘焦点时 Rune 自己也读作 active，系统认的前台应用却还是
+        // 原来那个。直接激活，已经是前台时这一句等于什么都没做。
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     /// 拖出文件的建议名，跟随用户的「文件命名」偏好。

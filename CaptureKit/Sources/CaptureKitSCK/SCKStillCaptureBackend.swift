@@ -43,6 +43,20 @@ public final class SCKStillCaptureBackend: StillCaptureBackend, @unchecked Senda
         ShareableContentSnapshot(content: try await store.fetch().content)
     }
 
+    /// 保温缓存里此刻有没有可直接用的屏幕清单（不触发现查）。
+    /// 选区浮层靠它决定"先定格再露面"（清单是热的、定格只要一次抓帧）
+    /// 还是退回"浮层先出场"（清单是冷的、现查要半秒以上，不能让界面干等）。
+    public func hasWarmShareableContent() async -> Bool {
+        await store.isWarm()
+    }
+
+    /// 强制现查一次屏幕清单并更新保温缓存。
+    /// 缓存最多 30 秒旧：这期间新开出来的窗口还不在里面，
+    /// 定格帧要排除它们时必须先刷新，否则会把 Rune 自己的窗口烤进画面。
+    public func refreshShareableContent() async throws -> ShareableContentSnapshot {
+        ShareableContentSnapshot(content: try await store.fetch(force: true).content)
+    }
+
     /// 预热：填屏幕清单缓存 + 用 1×1 像素不可见小图焐热采集管线。
     /// 在选区 overlay 弹出时调用，拖框期间就完成，松手即拍。
     public func prewarm() async throws {
@@ -351,5 +365,10 @@ private actor ContentStore {
         self.snapshot = newSnapshot
         self.fetchedAt = Date()
         return newSnapshot
+    }
+
+    /// 缓存里有没有未过期的快照（只看不查）。
+    func isWarm() -> Bool {
+        snapshot != nil && Date().timeIntervalSince(fetchedAt) < ttl
     }
 }

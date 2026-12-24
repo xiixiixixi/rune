@@ -1,6 +1,7 @@
 import AppKit
 import CaptureKit
 import CaptureKitSCK
+import OSLog
 @preconcurrency import ScreenCaptureKit
 
 struct RegionSelection {
@@ -36,6 +37,9 @@ struct WindowCandidate: Sendable {
     let cgFrame: CGRect
     /// 所在屏的局部坐标（AppKit 左下原点；由 overlay 按屏换算填充）
     var localRect: CGRect = .zero
+    /// 是不是"弹出层"窗口（下拉菜单、右键菜单、菜单栏菜单：系统给的层级是 101/102）。
+    /// 这类窗口一有别的应用抢前台就被系统收掉，成片一律取选区时的定格帧，不现抓。
+    var isPopup = false
 }
 
 @MainActor
@@ -51,6 +55,10 @@ final class RegionSelectionOverlay {
     private var selectedMode: CaptureMode = .region
     /// 窗口身份表（窗口 ID → 属于哪个 App）。由 ScreenCaptureKit 清单解析。
     private var windowIdentities: [CGWindowID: WindowIdentity] = [:]
+    /// 定格那一刻开着的弹出层（下拉菜单、右键菜单）。系统原生菜单在浮层拿到
+    /// 键盘焦点后就被收掉，窗口清单里再查不到它——可浮层上显示的定格帧里它
+    /// 还在，用户点它就该截到它。所以把它们按定格时的位置一直留在候选里。
+    private var frozenPopups: [WindowCandidate] = []
     /// 窗口清单周期刷新用的定时器。
     private var windowRefreshTimer: Timer?
     /// 各屏选区视图（刷新时回填窗口清单）。
@@ -80,6 +88,24 @@ final class RegionSelectionOverlay {
         }
     }
 
+    /// 定格结果：每屏一张定格帧 + 窗口身份表。
+    private struct FrozenScreen {
+        var frames: [CGDirectDisplayID: CGImage] = [:]
+        var identities: [CGWindowID: WindowIdentity] = [:]
+        /// 定格帧里确实没有 Rune 自己的窗口（排除生效，或本来就没有）。
+        var excludesSelf = false
+    }
+
+    private static let logger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "com.tc.rune",
+        category: "RegionSelection"
+    )
+
+    private static func milliseconds(_ duration: Duration) -> Int {
+        let parts = duration.components
+        return Int(parts.seconds * 1_000 + parts.attoseconds / 1_000_000_000_000_000)
+    }
+
     private func showOverlays() async {
         let crosshair = CrosshairCursor.shared.makeCursor()
         if let app = NSWorkspace.shared.frontmostApplication,
@@ -93,14 +119,31 @@ final class RegionSelectionOverlay {
             )
         }
 
-        // ① 先弹窗口（无定格帧/窗口清单）：按快捷键瞬间出现、立即可拖拽。
-        //    修"第一次拖拽没反应"——此前要等 1-2.5s 的定格帧抓取完才建窗口，
-        //    用户第一次按下时界面还不存在，事件落在桌面上。
+        // ① 先定格、后露面——只要屏幕清单是热的（常驻保温，通常都是）。
+        //    定格时 Rune 的浮层还没建，屏幕原样：悬停才出现的 tooltip、点开的
+        //    下拉都在定格帧里，这一帧里也绝不可能带着我们自己的蒙层。
+        //    以前是浮层先盖上去、再抓定格：鼠标底下换了窗口，悬停类弹窗在
+        //    这半秒到一秒里先没了，抓到的定格帧里已经没有它。
+        //    清单是冷的（刚启动、刚睡醒，现查要半秒以上）就反过来：浮层先出场
+        //    别让界面干等（"第一次拖拽没反应"就是界面出晚了），定格帧随后补上。
+        let started = ContinuousClock.now
+        let freezesFirst = (try? await freezeEngine.hasWarmShareableContent()) ?? false
+        var frozen = freezesFirst ? await freezeScreenRememberingPopups() : FrozenScreen()
+        if freezesFirst {
+            Self.logger.notice(
+                "Selection froze before showing frames=\(frozen.frames.count, privacy: .public) ms=\(Self.milliseconds(started.duration(to: .now)), privacy: .public)"
+            )
+        }
+        let candidates = currentWindowCandidates()
+
+        // ② 带着定格画面建浮层。面板不激活 Rune（见 OverlayPanel）：它只拿键盘
+        //    焦点，用户开着的菜单、浮窗不会被系统收掉，长图也才有活的窗口可滚。
         var views: [(screen: NSScreen, view: SelectionView)] = []
+        let screenNumberKey = NSDeviceDescriptionKey(rawValue: "NSScreenNumber")
         for screen in NSScreen.screens {
-            let window = OverlayWindow(
+            let window = OverlayPanel(
                 contentRect: screen.frame,
-                styleMask: .borderless,
+                styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
                 backing: .buffered,
                 defer: false
             )
@@ -110,44 +153,73 @@ final class RegionSelectionOverlay {
             window.hasShadow = false
             window.ignoresMouseEvents = false
             window.acceptsMouseMovedEvents = true
+            window.hidesOnDeactivate = false
+            window.isReleasedWhenClosed = false
+            window.becomesKeyOnlyIfNeeded = false
+            window.animationBehavior = .none
+            window.isMovable = false
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenPrimary]
 
+            let displayID = (screen.deviceDescription[screenNumberKey] as? NSNumber)
+                .map { CGDirectDisplayID($0.uint32Value) } ?? 0
             let overlayView = SelectionView(
                 screen: screen,
-                frozenFrame: nil,
+                frozenFrame: frozen.frames[displayID],
                 windows: [],
                 fallbackSource: frontmostSource,
                 cursor: crosshair
-            ) { [weak self] rect, source in
-                self?.finishSelection(rect: rect, screen: screen, source: source)
-            } onSelectWindow: { [weak self] candidate in
-                self?.finishWindowSelection(candidate: candidate, screen: screen)
+            ) { [weak self] rect, source, optionHeld in
+                self?.finishSelection(
+                    rect: rect,
+                    screen: screen,
+                    source: source,
+                    optionHeld: optionHeld
+                )
+            } onSelectWindow: { [weak self] candidate, optionHeld in
+                self?.finishWindowSelection(
+                    candidate: candidate,
+                    screen: screen,
+                    optionHeld: optionHeld
+                )
             } onCancel: { [weak self] in
                 self?.cancelSelection()
             }
 
             window.contentView = overlayView
-            // 只前置不出键：窗口立即接收鼠标，但激活/成为 key 会抢走前台的
-            // 焦点、把用户正开着的菜单/弹窗收掉——那必须等静帧抓完再干。
             window.orderFrontRegardless()
             overlayWindows.append(window)
             views.append((screen, overlayView))
         }
+        applyWindowCandidates(candidates, to: views)
+        selectionViews = views
 
         crosshair.push()
         crosshair.set()
 
-        // ② 静帧 + 窗口清单先抓（此刻屏幕状态未被打扰），抓完回填各屏视图
-        await fetchOverlayData(for: views)
+        // ②' 冷清单：浮层已经出场，这里才抓定格并回填（界面从"实况"换成"定格"）。
+        if !freezesFirst {
+            frozen = await freezeScreenRememberingPopups()
+            applyWindowCandidates(currentWindowCandidates(), to: views)
+            Self.logger.notice(
+                "Selection showed live first frames=\(frozen.frames.count, privacy: .public) ms=\(Self.milliseconds(started.duration(to: .now)), privacy: .public)"
+            )
+        }
 
-        // ②' 之后开着窗口清单刷新：唤醒之后新开的窗口/弹出的菜单也要能认。
-        selectionViews = views
+        // ②'' 之后开着窗口清单刷新：唤醒之后新开的窗口/弹出的菜单也要能认。
         startWindowRefresh()
 
-        // ③ 静帧到手才接管焦点（此刻真菜单即使收起，浮层上显示的仍是
-        // 收起前的定格画面）；激活后 Esc 取消也才可用
-        NSApp.activate(ignoringOtherApps: true)
+        // ③ 键盘焦点给主屏那块浮层：Esc 取消、方向键微调、回车确认都靠它。
+        //    面板是不激活应用的那种，拿焦点不等于抢前台（飞书是抢前台）。
+        //    代价：系统原生菜单（下拉、右键菜单）一有别的窗口拿走键盘焦点就会被
+        //    系统收起，这一点绕不过来。所以成片取的是①那一步抓好的定格帧
+        //    （清单冷时是②'补抓的那一帧），菜单在定格帧里，见
+        //    CaptureOrchestrator.processRegionSelection。
+        //    浮窗（popover）、面板这类不靠键盘跟踪的弹层不受影响，长图也才有
+        //    活着的窗口可滚。
         overlayWindows.first?.makeKeyAndOrderFront(nil)
+        Self.logger.notice(
+            "Selection overlay shown freezesFirst=\(freezesFirst, privacy: .public) frames=\(frozen.frames.count, privacy: .public) ms=\(Self.milliseconds(started.duration(to: .now)), privacy: .public) key=\(self.overlayWindows.first?.isKeyWindow == true, privacy: .public)"
+        )
 
         // ④ 模式条：飞书同款，顶部居中一条，框选途中可随时改模式。
         //    画在主屏那一块浮层视图上，拖框起点落在条上也不会吃掉拖拽。
@@ -197,12 +269,15 @@ final class RegionSelectionOverlay {
             guard let number = info[kCGWindowNumber as String] as? NSNumber else { continue }
             let windowID = CGWindowID(number.uint32Value)
             let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
-            guard (0...20).contains(layer) else { continue }
+            // 弹出层（下拉菜单、右键菜单、菜单栏菜单）系统记在 101/102 层。
+            // 它们也是用户想截的东西——点一下就该截到它，而不是它背后那层窗口。
+            let isPopup = (101...102).contains(layer)
+            guard isPopup || (0...20).contains(layer) else { continue }
             let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
             guard alpha > 0.05 else { continue }
             guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
                   let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { continue }
-            guard bounds.width >= 60, bounds.height >= 40 else { continue }
+            guard bounds.width >= 60, bounds.height >= (isPopup ? 12 : 40) else { continue }
             let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
             guard pid > 0 else { continue }
 
@@ -230,7 +305,9 @@ final class RegionSelectionOverlay {
                 windowTitle: identity?.title,
                 processID: pid
             )
-            candidates.append(WindowCandidate(id: windowID, source: source, cgFrame: bounds))
+            var candidate = WindowCandidate(id: windowID, source: source, cgFrame: bounds)
+            candidate.isPopup = isPopup
+            candidates.append(candidate)
         }
         return candidates
     }
@@ -253,95 +330,128 @@ final class RegionSelectionOverlay {
         return map
     }
 
-    /// 抓定格帧（每屏并行）+ 窗口清单，抓完回填 SelectionView。
-    private func fetchOverlayData(for views: [(screen: NSScreen, view: SelectionView)]) async {
-        // 从共享保温缓存取屏幕清单（启动时常驻预热已焐热）：窗口清单和悬停
-        // 高亮即时就绪，不再等 0.5–1.5s 现查——快速单击也能正确命中窗口，
-        // 而不是因清单为空退化成全屏。定格帧仍在下面现抓，保持"此刻"。
-        let shareableContent = (try? await freezeEngine.shareableContent())?.content
+    /// 抓定格帧（每屏一张）+ 窗口身份表。
+    ///
+    /// 定格帧必须排除 Rune 自己的窗口（贴图、素材库、提示条），否则画面里
+    /// 会烤进我们自己的界面。排除靠 SCShareableContent 里的窗口对象，而那份
+    /// 清单是保温缓存（最长 30 秒旧）：这段时间里新开出来的 Rune 窗口还不在
+    /// 里面，所以先用 CGWindowList 现查一遍自己的在屏窗口，缺了就强制刷新清单。
+    private func freezeScreen() async -> FrozenScreen {
         let myBundleID = Bundle.main.bundleIdentifier ?? ""
-
-        // 系统层窗口一律不算候选：控制中心、Dock、通知中心这些浮层
-        // 会在唤醒截图时盖在最上面，认成它们等于没认。
-        let ignoredSystemBundleIDs = Self.ignoredSystemBundleIDs
-
-        // 定格帧必须用「全新」的共享清单来排除自己。
-        //
-        // shareableContent() 是带 TTL 的保温缓存，而缓存是在浮层建窗之前填的
-        // （prewarm / 每 25s 的保温轮询），那时 Rune 没有窗口，applications 里
-        // 根本没有我们——拿缓存清单做 excludingApplications 等于谁都不排除，
-        // 抓到的帧会带着浮层那层黑蒙版。这里多花一次现查。
-        //
-        // 同一份现查清单顺带解析窗口身份（辅助进程会被 SCK 归到主应用）。
-        let freshContent = try? await SCShareableContent.excludingDesktopWindows(
-            false,
-            onScreenWindowsOnly: true
-        )
-        let exclusionContent = freshContent ?? shareableContent
-        let excludedApps = exclusionContent?.applications.filter {
-            $0.bundleIdentifier == myBundleID
-        } ?? []
-        // 兜底：应用没在清单里时，直接点名排除我们自己的窗口。
-        let myWindows = exclusionContent?.windows.filter {
-            $0.owningApplication?.bundleIdentifier == myBundleID
-        } ?? []
-
-        // 窗口候选：几何 + 前后顺序一律现查 CGWindowList（活的），
-        // 应用归属用上面那份现查清单解析。
-        windowIdentities = freshContent.map(Self.resolveWindowIdentities(from:)) ?? [:]
-        let candidates = Self.liveWindowCandidates(
-            identities: windowIdentities,
-            myBundleID: myBundleID,
-            ignoredBundleIDs: ignoredSystemBundleIDs
-        )
-
-        var frozenFrames: [CGDirectDisplayID: CGImage] = [:]
-        frozenFramesExcludedSelf = false
-        if let displays = exclusionContent?.displays {
-            for display in displays {
-                // 两条排除路径任一可用即可；两条都拿不到就说明这帧不可信
-                // （可能带着蒙版），宁可不给，让编排器退回复抓。
-                let filter: SCContentFilter
-                if !excludedApps.isEmpty {
-                    filter = SCContentFilter(
-                        display: display,
-                        excludingApplications: excludedApps,
-                        exceptingWindows: []
-                    )
-                } else if !myWindows.isEmpty {
-                    filter = SCContentFilter(display: display, excludingWindows: myWindows)
-                } else {
-                    continue
-                }
-                frozenFramesExcludedSelf = true
-
-                let config = SCStreamConfiguration()
-                let scale = CGFloat(filter.pointPixelScale)
-                config.width = Int(filter.contentRect.width * scale)
-                config.height = Int(filter.contentRect.height * scale)
-                config.showsCursor = false
-                config.pixelFormat = kCVPixelFormatType_32BGRA
-                if let img = try? await SCScreenshotManager.captureImage(
-                    contentFilter: filter, configuration: config
-                ) {
-                    frozenFrames[display.displayID] = img
-                }
+        guard var content = (try? await freezeEngine.shareableContent())?.content else {
+            return FrozenScreen()
+        }
+        if !Self.ownOnScreenWindowsAreCovered(by: content) {
+            if let refreshed = (try? await freezeEngine.refreshShareableContent())?.content {
+                content = refreshed
             }
         }
-        frozenFramesByDisplay = frozenFrames
 
-        // 先回填窗口清单：它吃的是缓存，必须立刻到位——用户可能马上单击命中
-        // 某个窗口，清单晚到就会退化成全屏。
+        let ownApps = content.applications.filter { $0.bundleIdentifier == myBundleID }
+        let ownWindows = content.windows.filter {
+            $0.owningApplication?.bundleIdentifier == myBundleID
+        }
+
+        var result = FrozenScreen()
+        result.identities = Self.resolveWindowIdentities(from: content)
+        // 整个应用在清单里 = 之后新建的窗口也会被排除；否则必须每个在屏窗口都点到名。
+        result.excludesSelf = !ownApps.isEmpty
+            || Self.ownOnScreenWindowsAreCovered(by: content)
+        guard result.excludesSelf else {
+            // 一帧都不给：带着我们自己界面的定格帧会连蒙层一起烤进成片，
+            // 宁可让浮层显示实况、成片回头现抓。
+            Self.logger.error("Selection freeze skipped: Rune windows are not all excludable")
+            return result
+        }
+        for display in content.displays {
+            // 两条排除路径：Rune 在应用清单里就整个应用排除（连之后新建的窗口
+            // 一起排除）；否则点名排除它的各个窗口。
+            let filter: SCContentFilter
+            if !ownApps.isEmpty {
+                filter = SCContentFilter(
+                    display: display,
+                    excludingApplications: ownApps,
+                    exceptingWindows: []
+                )
+            } else {
+                filter = SCContentFilter(display: display, excludingWindows: ownWindows)
+            }
+
+            let config = SCStreamConfiguration()
+            let scale = CGFloat(filter.pointPixelScale)
+            config.width = Int(filter.contentRect.width * scale)
+            config.height = Int(filter.contentRect.height * scale)
+            config.showsCursor = false
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            if let img = try? await SCScreenshotManager.captureImage(
+                contentFilter: filter, configuration: config
+            ) {
+                result.frames[display.displayID] = img
+            }
+        }
+        return result
+    }
+
+    /// Rune 自己在屏幕上的窗口是不是都在这份清单里（看得见、有面积的才算）。
+    /// 没有自己的在屏窗口时自然算"都在"。
+    private static func ownOnScreenWindowsAreCovered(by content: SCShareableContent) -> Bool {
+        let listed = Set(content.windows.map(\.windowID))
+        return ownVisibleWindowIDs().isSubset(of: listed)
+    }
+
+    private static func ownVisibleWindowIDs() -> Set<CGWindowID> {
+        guard let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
+            as? [[String: Any]] else { return [] }
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        var ids: Set<CGWindowID> = []
+        for info in infos {
+            guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  pid == myPID,
+                  let number = (info[kCGWindowNumber as String] as? NSNumber),
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  bounds.width * bounds.height >= 64 else { continue }
+            ids.insert(CGWindowID(number.uint32Value))
+        }
+        return ids
+    }
+
+    /// 定格结果落到状态位和各屏视图上。
+    private func applyFrozenState(_ frozen: FrozenScreen) {
+        frozenFramesByDisplay = frozen.frames
+        // 帧存在且确认不含我们自己的窗口才可信（见 freezeScreen 的 excludesSelf）。
+        frozenFramesExcludedSelf = frozen.excludesSelf && !frozen.frames.isEmpty
+        windowIdentities = frozen.identities
         let screenNumberKey = NSDeviceDescriptionKey(rawValue: "NSScreenNumber")
-        applyWindowCandidates(candidates, to: views)
-
-        // 定格帧最后回填：这一步要现查共享清单（见上面的说明），会慢一点。
-        // 到货前浮层画的是较浓的遮罩，到货后换成定格画面。
-        for (screen, view) in views {
+        for (screen, view) in selectionViews {
             let displayID = (screen.deviceDescription[screenNumberKey] as? NSNumber)
                 .map { CGDirectDisplayID($0.uint32Value) } ?? 0
-            view.updateFrozenFrame(frozenFrames[displayID])
+            view.updateFrozenFrame(frozen.frames[displayID])
         }
+    }
+
+    /// 抓定格帧落到界面上，并记下定格那一刻开着的弹出层（见 frozenPopups）。
+    private func freezeScreenRememberingPopups() async -> FrozenScreen {
+        let frozen = await freezeScreen()
+        applyFrozenState(frozen)
+        frozenPopups = liveCandidates().filter(\.isPopup)
+        return frozen
+    }
+
+    /// 此刻活着的窗口（系统窗口清单，从前往后）。
+    private func liveCandidates() -> [WindowCandidate] {
+        Self.liveWindowCandidates(
+            identities: windowIdentities,
+            myBundleID: Bundle.main.bundleIdentifier ?? "",
+            ignoredBundleIDs: Self.ignoredSystemBundleIDs
+        )
+    }
+
+    /// 回填给各屏视图的候选：定格时的弹出层排最前（它们本来就盖在所有窗口
+    /// 上面），后面接此刻活着的普通窗口。定格之后新冒出来的弹出层不要——
+    /// 浮层盖着全屏，用户根本看不见它。
+    private func currentWindowCandidates() -> [WindowCandidate] {
+        frozenPopups + liveCandidates().filter { !$0.isPopup }
     }
 
     /// 把窗口候选换算成各屏局部坐标后回填。
@@ -399,7 +509,10 @@ final class RegionSelectionOverlay {
             ignoredBundleIDs: Self.ignoredSystemBundleIDs
         )
         // 身份对不上（窗口 ID 被系统回收后复用给别的窗口）也要重新解析。
+        // 弹出层（菜单）不参与：它们本来就不进 ScreenCaptureKit 的清单，
+        // 按进程号认应用就够了，否则菜单开着的时候每拍都会白查一次慢清单。
         let stale = candidates.contains { candidate in
+            guard !candidate.isPopup else { return false }
             guard let known = windowIdentities[candidate.id] else { return true }
             return known.processID != (candidate.source?.processID ?? known.processID)
         }
@@ -415,14 +528,17 @@ final class RegionSelectionOverlay {
                 ignoredBundleIDs: Self.ignoredSystemBundleIDs
             )
         }
-        applyWindowCandidates(candidates, to: selectionViews)
+        applyWindowCandidates(
+            frozenPopups + candidates.filter { !$0.isPopup },
+            to: selectionViews
+        )
     }
 
 
     // MARK: - 快门签名（选区完成）
 
     /// 光圈收缩 + 一次触感白色脉冲：ADA "Delight" 的签名动效。
-    /// reduce-motion 跳过；脉冲层挂 OverlayWindow 的 contentView layer。
+    /// reduce-motion 跳过；脉冲层挂浮层面板的 contentView layer。
     private func fireShutterPulse(in rect: CGRect, on screen: NSScreen) {
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         guard !reduceMotion else { return }
@@ -462,7 +578,8 @@ final class RegionSelectionOverlay {
     private func finishSelection(
         rect: CGRect,
         screen: NSScreen,
-        source: CaptureSource?
+        source: CaptureSource?,
+        optionHeld: Bool
     ) {
         defer { selectedMode = .region }
         NSCursor.pop()
@@ -489,7 +606,7 @@ final class RegionSelectionOverlay {
             displayID: displayID,
             windowID: nil,
             source: source ?? frontmostSource,
-            togglesQuickCopy: NSEvent.modifierFlags.contains(.option),
+            togglesQuickCopy: optionHeld,
             frozenFrame: frozenFramesExcludedSelf ? frozenFramesByDisplay[displayID] : nil,
             mode: selectedMode
         )
@@ -502,7 +619,13 @@ final class RegionSelectionOverlay {
     }
 
     /// 单击命中窗口：整窗捕获（走 SCK desktopIndependentWindow，不带阴影）。
-    private func finishWindowSelection(candidate: WindowCandidate, screen: NSScreen) {
+    /// 点中的是弹出层（菜单）时不现抓窗口：这类窗口一有风吹草动就没了，
+    /// 成片取选区时的定格帧——那就是用户点下去时看到的东西。
+    private func finishWindowSelection(
+        candidate: WindowCandidate,
+        screen: NSScreen,
+        optionHeld: Bool
+    ) {
         NSCursor.pop()
 
         let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
@@ -518,9 +641,9 @@ final class RegionSelectionOverlay {
             pointsRect: pointsRect,
             scaleFactor: screen.backingScaleFactor,
             displayID: displayID,
-            windowID: candidate.id,
+            windowID: candidate.isPopup ? nil : candidate.id,
             source: candidate.source,
-            togglesQuickCopy: NSEvent.modifierFlags.contains(.option),
+            togglesQuickCopy: optionHeld,
             frozenFrame: frozenFramesExcludedSelf ? frozenFramesByDisplay[displayID] : nil,
             mode: selectedMode
         )
@@ -573,6 +696,7 @@ final class RegionSelectionOverlay {
         windowRefreshTimer?.invalidate()
         windowRefreshTimer = nil
         selectionViews.removeAll()
+        frozenPopups = []
         let windowIDs = Set(overlayWindows.map { CGWindowID($0.windowNumber) })
         for window in overlayWindows {
             window.orderOut(nil)
@@ -662,11 +786,18 @@ final class CrosshairCursor {
     }
 }
 
-// MARK: - Overlay Window (prevents AppKit cursor resets)
+// MARK: - Overlay Panel (prevents AppKit cursor resets)
 
-private final class OverlayWindow: NSWindow {
+/// 选区浮层：不激活应用的面板（nonactivating panel）。
+///
+/// 它照样能当 key window 收键盘（Esc 取消、方向键微调、回车确认都不受影响），
+/// 但 Rune 全程不抢前台——前台应用还是用户原来那个，他开着的下拉菜单、
+/// 浮窗不会被系统收掉，长图也才有活着的窗口可滚。
+/// 以前这里先 `NSApp.activate` 再出键：系统一换前台应用就把真菜单收了，
+/// 用户看到的就是"一按截图菜单就没了"。
+private final class OverlayPanel: NSPanel {
     override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
+    override var canBecomeMain: Bool { false }
 
     override func cursorUpdate(with event: NSEvent) {
         // Swallow cursor updates — we manage the cursor ourselves in SelectionView
@@ -710,8 +841,9 @@ private final class SelectionView: NSView {
     /// 拖到屏幕边缘 8pt 内自动贴边（系统截图工具同款手感），
     /// 配合近全屏贴齐让"拖满全屏"一次到位。
     private static let edgeMagnetRadius: CGFloat = 8
-    private let onSelect: (CGRect, CaptureSource?) -> Void
-    private let onSelectWindow: (WindowCandidate) -> Void
+    /// 回调里的 Bool = 松手那一刻是否按着 ⌥（见 optionKeyHeld）。
+    private let onSelect: (CGRect, CaptureSource?, Bool) -> Void
+    private let onSelectWindow: (WindowCandidate, Bool) -> Void
     private let onCancel: () -> Void
 
     /// M1 §3.4 状态机：驱动选区流程（比例轮换、方向键微调、确认、取消）。
@@ -724,8 +856,8 @@ private final class SelectionView: NSView {
         windows: [WindowCandidate],
         fallbackSource: CaptureSource?,
         cursor: NSCursor,
-        onSelect: @escaping (CGRect, CaptureSource?) -> Void,
-        onSelectWindow: @escaping (WindowCandidate) -> Void,
+        onSelect: @escaping (CGRect, CaptureSource?, Bool) -> Void,
+        onSelectWindow: @escaping (WindowCandidate, Bool) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.screen = screen
@@ -1134,7 +1266,7 @@ private final class SelectionView: NSView {
             case .ratio16_9: return "  (16:9)"
             }
         }()
-        let label = "\(w) × \(h)\(ratioText)\(Self.flowHint())" as NSString
+        let label = "\(w) × \(h)\(ratioText)\(flowHint())" as NSString
         let attrs: [NSAttributedString.Key: Any] = [
             .font: RuneFont.appKit(size: 11, weight: .medium),
             .foregroundColor: NSColor.white,
@@ -1152,8 +1284,8 @@ private final class SelectionView: NSView {
     }
 
     /// 只在按住 ⌥ 时才提示——平时不占地方，一按住就告诉你松手会发生什么。
-    private static func flowHint() -> String {
-        guard NSEvent.modifierFlags.contains(.option) else { return "" }
+    private func flowHint() -> String {
+        guard optionKeyHeld else { return "" }
         return AppPreferences.captureFlow == .quickCopy ? "  ⌥ 打开确认台" : "  ⌥ 直接复制"
     }
 
@@ -1207,6 +1339,7 @@ private final class SelectionView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         crosshairCursor.set()
+        optionKeyHeld = event.modifierFlags.contains(.option)
         let loc = convert(event.locationInWindow, from: nil)
         // 模式条优先：点在条上只切换模式，不起拖拽（否则从条上起手会框选失败）
         if let modeBarRect,
@@ -1258,6 +1391,9 @@ private final class SelectionView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         guard let start = dragStart else { return }
+        // 以事件自带的修饰键为准：Rune 不是前台应用时 NSEvent.modifierFlags
+        // 这个"全局当前值"不一定跟着我们的窗口走。
+        optionKeyHeld = event.modifierFlags.contains(.option)
         let rawEnd = convert(event.locationInWindow, from: nil)
         let rawRect = rectFromPoints(start, rawEnd)
 
@@ -1272,19 +1408,19 @@ private final class SelectionView: NSView {
                 magnetRadius: Self.edgeMagnetRadius
             )
             let center = CGPoint(x: rect.midX, y: rect.midY)
-            onSelect(rect, hitWindow(at: center)?.source ?? fallbackSource)
+            onSelect(rect, hitWindow(at: center)?.source ?? fallbackSource, optionKeyHeld)
         } else if let element = pressedElement,
                   element.localRect.insetBy(dx: -2, dy: -2).contains(rawEnd) {
             machine.reduce(.confirm)
-            onSelect(element.localRect, element.source)
+            onSelect(element.localRect, element.source, optionKeyHeld)
         } else if let hit = hitWindow(at: rawEnd) {
             // 区域+窗口+全屏合并：原地点击命中窗口 → 截整窗
             machine.reduce(.confirm)
-            onSelectWindow(hit)
+            onSelectWindow(hit, optionKeyHeld)
         } else {
             // 原地点击未命中窗口 → 截整屏（点桌面=全屏，与其他家一致）
             machine.reduce(.confirm)
-            onSelect(bounds, fallbackSource)
+            onSelect(bounds, fallbackSource, optionKeyHeld)
         }
     }
 
@@ -1313,9 +1449,11 @@ private final class SelectionView: NSView {
         hoveredElement = nil
         guard dragStart == nil,
               AppPreferences.detectUIElements,
-              UIElementDetector.isTrusted,
-              let window = hitWindow(at: localPoint),
-              let processID = window.source?.processID,
+               UIElementDetector.isTrusted,
+               let window = hitWindow(at: localPoint),
+               // 弹出层（菜单）整个截，不在它里面再找界面元素。
+               !window.isPopup,
+               let processID = window.source?.processID,
               let source = window.source else { return }
 
         let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
@@ -1354,9 +1492,13 @@ private final class SelectionView: NSView {
         }
     }
 
+    /// 此刻是否按着 ⌥（只认事件自带的修饰键，见 mouseUp）。
+    private(set) var optionKeyHeld = false
+
     /// ⌥ 按下/松开时立刻重画，让尺寸标签里的「⌥ 直接复制 / 打开确认台」提示
     /// 跟着修饰键实时出现和消失。
     override func flagsChanged(with event: NSEvent) {
+        optionKeyHeld = event.modifierFlags.contains(.option)
         needsDisplay = true
     }
 
@@ -1429,7 +1571,7 @@ private final class SelectionView: NSView {
         guard rect.width > 3, rect.height > 3 else { return }
         machine.reduce(.confirm)
         let center = CGPoint(x: rect.midX, y: rect.midY)
-        onSelect(rect, hitWindow(at: center)?.source ?? fallbackSource)
+        onSelect(rect, hitWindow(at: center)?.source ?? fallbackSource, optionKeyHeld)
     }
 
     /// 按 aspectRatioMode 约束目标点（保持 dragStart 固定，调整 dragCurrent 满足比例）。

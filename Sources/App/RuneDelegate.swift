@@ -551,6 +551,10 @@ final class RuneDelegate: NSObject, NSApplicationDelegate {
         if ProcessInfo.processInfo.arguments.contains("--audit-select") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 Task { @MainActor in
+                    // 先把屏幕清单焐热再唤起截图：用户平时用的 Rune 常驻后台、
+                    // 每 25 秒保温一次，唤起时清单都是热的——选区浮层走"先定格
+                    // 再露面"那条路。不焐热测到的是冷启动的兜底路径。
+                    await CaptureOrchestrator.shared.warmEngineForAudit()
                     await CaptureOrchestrator.shared.performCapture(.main, on: NSScreen.main)
                 }
             }

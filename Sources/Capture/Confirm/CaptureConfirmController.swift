@@ -15,7 +15,7 @@ enum ConfirmDisposition: Equatable {
 /// 截图确认模式控制器：截图后不落盘，冻结显示 + 底部工具栏，用户确认才保存。
 ///
 /// 交互（docs/交互设计.md · 截图确认模式）：
-/// - 全屏 OverlayWindow 显示刚截的图（屏幕冻结感）
+/// - 全屏画布（不激活应用的面板 CanvasPanel）显示刚截的图（屏幕冻结感）
 /// - 屏幕底部居中浮起红白工具栏（标注/复制/贴图/取消/保存）
 /// - Enter=回车默认动作（出厂仅复制）、⇧⌘Enter=复制并保存、⌘S=保存、
 ///   Esc=取消（零残留：不写文件、不建历史）
@@ -28,7 +28,7 @@ final class CaptureConfirmController: NSObject {
         category: "ScrollCaptureTransition"
     )
 
-    private var canvasWindow: OverlayWindow?
+    private var canvasWindow: CanvasPanel?
     private var toolbarPanel: NSPanel?
     private var continuation: CheckedContinuation<[AnnotationItem]?, Never>?
     private var targetScreen: NSScreen?
@@ -127,9 +127,9 @@ final class CaptureConfirmController: NSObject {
             screen: screen,
             controller: self
         )
-        let window = OverlayWindow(
+        let window = CanvasPanel(
             contentRect: screen.frame,
-            styleMask: .borderless,
+            styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
@@ -137,9 +137,16 @@ final class CaptureConfirmController: NSObject {
         window.backgroundColor = .clear
         window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.maximumWindow)))
         window.hasShadow = false
+        window.hidesOnDeactivate = false
+        window.isReleasedWhenClosed = false
+        window.becomesKeyOnlyIfNeeded = false
+        window.animationBehavior = .none
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenPrimary]
         window.contentView = canvas
         window.makeKeyAndOrderFront(nil)
+        Self.transitionLogger.notice(
+            "Confirm stage shown key=\(window.isKeyWindow, privacy: .public)"
+        )
 
         canvasWindow = window
         self.canvas = canvas
@@ -186,7 +193,13 @@ final class CaptureConfirmController: NSObject {
         }
         #endif
 
-        NSApp.activate(ignoringOtherApps: true)
+        // 这里刻意不 `NSApp.activate`：画布是不激活应用的面板，照样收键盘
+        // （快捷键、回车、Esc 都在画布的 keyDown 里）。Rune 不抢前台，用户在
+        // 原应用里开着的下拉菜单、浮窗就还活着——点「长图」才有活的窗口可滚。
+        // 以前一进确认台就抢前台：菜单在框选那一步就被收掉，确认台上盖着的
+        // 定格图一撤，看起来就是"一点长图窗口就没了"。
+        // 真正需要前台应用身份的操作（打字输入法、把图拖去别的应用）各自
+        // 在开始那一刻再激活，见 ConfirmCanvasView.activateForEditing()。
     }
 
     // MARK: - 工具栏布局
@@ -495,8 +508,9 @@ extension CaptureConfirmController: NSGestureRecognizerDelegate {
 
 // MARK: - 窗口子类
 
-/// 全屏画布窗：照 RegionSelectionOverlay.OverlayWindow 的配方（可成为 key 才能收键盘）。
-private final class OverlayWindow: NSWindow {
+/// 全屏画布：不激活应用的面板（同选区浮层 OverlayPanel 的配方）。
+/// 能成为 key 收键盘，但不会把 Rune 顶成前台应用。
+private final class CanvasPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
     override func cursorUpdate(with event: NSEvent) {}
